@@ -1,0 +1,293 @@
+#!/bin/bash
+set -u
+
+MODE="${1:-}"
+KEY="${2:-}"
+TARGET_USER="${3:-root}"
+ID="${KEY#linux:}"
+ID="${ID#l:}"
+ID="${ID%.desktop}"
+
+if [ -z "$MODE" ] || [ -z "$ID" ]; then
+    echo "Usage: omalauncher-app-edit <desktop|flags|wrapper|test> <l:id|linux:id> [user|all]"
+    exit 1
+fi
+
+XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+LOCAL_APPS="$HOME/.local/share/applications"
+
+get_user_info() {
+    local u="$1"
+    local line
+    line=$(getent passwd "$u" 2>/dev/null || true)
+    if [ -z "$line" ]; then
+        return 1
+    fi
+    IFS=: read -r _ _ U_UID U_GID _ U_HOME _ <<< "$line"
+    return 0
+}
+
+list_login_users() {
+    awk -F: '
+        $1 == "root" || ($7 != "" && $7 !~ /\/(nologin|false|git-shell|halt|shutdown|sync)$/) {
+            print $1 ":" $3 ":" $4 ":" $6
+        }
+    ' /etc/passwd
+}
+
+list_all_users() {
+    awk -F: '$1 != "" && $6 != "" { print $1 ":" $3 ":" $4 ":" $6 }' /etc/passwd
+}
+
+find_desktop() {
+    local extra_dir="${1:-}"
+    for dir in ${extra_dir:+"$extra_dir"} "$LOCAL_APPS" /usr/local/share/applications /usr/share/applications; do
+        if [ -f "$dir/${ID}.desktop" ]; then
+            printf '%s\n' "$dir/${ID}.desktop"
+            return 0
+        fi
+    done
+    local found
+    found=$(find ${extra_dir:+"$extra_dir"} "$LOCAL_APPS" /usr/local/share/applications /usr/share/applications -maxdepth 2 -type f -iname "${ID}.desktop" 2>/dev/null | head -n 1 || true)
+    if [ -n "$found" ]; then
+        printf '%s\n' "$found"
+        return 0
+    fi
+    return 1
+}
+
+get_exec_line() {
+    awk '
+        /^\[Desktop Entry\]/ { in_entry=1; next }
+        /^\[/ { in_entry=0 }
+        in_entry && /^Exec=/ { sub(/^Exec=/, ""); print; exit }
+    ' "$1"
+}
+
+get_cmd_token() {
+    # Handle env VAR=val prefixes cleanly enough for common desktop files
+    local line="$1"
+    set -- $line
+    if [ "${1:-}" = "env" ]; then
+        shift
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                *=*) shift ;;
+                *) break ;;
+            esac
+        done
+    fi
+    local tok="${1:-}"
+    tok="${tok#\"}"
+    tok="${tok%\"}"
+    tok="${tok#\'}"
+    tok="${tok%\'}"
+    printf '%s\n' "$tok"
+}
+
+fail_msg() {
+    echo "$1" >&2
+    if [ -t 0 ]; then
+        read -r -p "Press Enter to close..." _
+    else
+        omalauncher notify "App Edit" "$1" >/dev/null 2>&1 || true
+    fi
+    exit 1
+}
+
+detect_flags_name() {
+    local name=""
+    for candidate in "$CMD_PATH" "/usr/bin/$CMD_BASE"; do
+        if [ -n "$candidate" ] && [ -f "$candidate" ] && head -c 4096 "$candidate" 2>/dev/null | grep -qE '[a-zA-Z0-9._-]+-flags\.conf'; then
+            name=$(grep -oE '[a-zA-Z0-9._-]+-flags\.conf' "$candidate" | head -n 1)
+            break
+        fi
+    done
+    printf '%s\n' "$name"
+}
+
+edit_wrapper() {
+    if [ -f "/usr/local/bin/$CMD_BASE" ] || [ -x "/usr/bin/$CMD_BASE" ]; then
+        TARGET="/usr/local/bin/$CMD_BASE"
+        if [ ! -f "$TARGET" ]; then
+            cat > "$TARGET" <<EOF
+#!/bin/sh
+# Wrapper for /usr/bin/$CMD_BASE (add flags like --no-sandbox here)
+exec /usr/bin/$CMD_BASE "\$@"
+EOF
+            chmod 755 "$TARGET"
+        fi
+        exec omarchy-edit "$TARGET"
+    fi
+    fail_msg "No /usr/bin/$CMD_BASE or /usr/local/bin/$CMD_BASE found for $ID (Exec=$EXEC_LINE)."
+}
+
+USER_APPS_EXTRA=""
+if [ "$TARGET_USER" != "all" ] && get_user_info "$TARGET_USER"; then
+    USER_APPS_EXTRA="$U_HOME/.local/share/applications"
+fi
+
+DESKTOP_FILE=$(find_desktop "$USER_APPS_EXTRA") || fail_msg "Could not find ${ID}.desktop in $LOCAL_APPS or /usr/share/applications."
+
+EXEC_LINE=$(get_exec_line "$DESKTOP_FILE")
+CMD_TOKEN=$(get_cmd_token "$EXEC_LINE")
+CMD_BASE=$(basename "${CMD_TOKEN:-$ID}")
+CMD_PATH=$(command -v "$CMD_TOKEN" 2>/dev/null || command -v "$CMD_BASE" 2>/dev/null || true)
+
+case "$MODE" in
+    desktop)
+        if [ "$TARGET_USER" = "all" ]; then
+            TMP_DIR=$(mktemp -d /tmp/omalauncher-edit.XXXXXX)
+            trap 'rm -rf "$TMP_DIR"' EXIT
+            TMP_FILE="$TMP_DIR/${ID}.desktop"
+            cp "$DESKTOP_FILE" "$TMP_FILE"
+            OLD_HASH=$(sha256sum < "$TMP_FILE" | cut -d' ' -f1)
+            omarchy-edit "$TMP_FILE"
+            NEW_HASH=$(sha256sum < "$TMP_FILE" | cut -d' ' -f1)
+            if [ "$OLD_HASH" != "$NEW_HASH" ]; then
+                mkdir -p /usr/local/share/applications
+                cp "$TMP_FILE" "/usr/local/share/applications/${ID}.desktop"
+                chmod 644 "/usr/local/share/applications/${ID}.desktop"
+                if [ -f "/usr/share/applications/${ID}.desktop" ]; then
+                    cp "$TMP_FILE" "/usr/share/applications/${ID}.desktop"
+                    chmod 644 "/usr/share/applications/${ID}.desktop"
+                fi
+                while IFS=: read -r uname uuid ugid uhome; do
+                    if [ -f "$uhome/.local/share/applications/${ID}.desktop" ]; then
+                        cp "$TMP_FILE" "$uhome/.local/share/applications/${ID}.desktop"
+                        chown "$uuid:$ugid" "$uhome/.local/share/applications/${ID}.desktop" 2>/dev/null || true
+                        chmod 644 "$uhome/.local/share/applications/${ID}.desktop"
+                    fi
+                done < <(list_all_users)
+                omalauncher notify "App Edit" "Updated ${ID}.desktop for all users." >/dev/null 2>&1 || true
+            fi
+            exit 0
+        fi
+
+        get_user_info "$TARGET_USER" || fail_msg "Unknown user: $TARGET_USER"
+        TARGET_APPS="$U_HOME/.local/share/applications"
+        mkdir -p "$TARGET_APPS"
+        chown "$U_UID:$U_GID" "$U_HOME/.local" "$U_HOME/.local/share" "$TARGET_APPS" 2>/dev/null || true
+        TARGET="$TARGET_APPS/${ID}.desktop"
+        if [ ! -f "$TARGET" ]; then
+            cp "$DESKTOP_FILE" "$TARGET"
+            chown "$U_UID:$U_GID" "$TARGET" 2>/dev/null || true
+            chmod 644 "$TARGET"
+        fi
+        exec omarchy-edit "$TARGET"
+        ;;
+
+    flags)
+        FLAGS_NAME=$(detect_flags_name)
+
+        if [ "$TARGET_USER" = "all" ]; then
+            if [ -z "$FLAGS_NAME" ]; then
+                for f in "${CMD_BASE}-flags.conf" "${ID}-flags.conf"; do
+                    while IFS=: read -r _ _ _ uhome; do
+                        if [ -f "$uhome/.config/$f" ]; then
+                            FLAGS_NAME="$f"
+                            break 2
+                        fi
+                    done < <(list_login_users)
+                done
+            fi
+
+            if [ -n "$FLAGS_NAME" ]; then
+                TMP_DIR=$(mktemp -d /tmp/omalauncher-edit.XXXXXX)
+                trap 'rm -rf "$TMP_DIR"' EXIT
+                TMP_FILE="$TMP_DIR/$FLAGS_NAME"
+                SEEDED=0
+                if [ -f "$XDG_CONFIG_HOME/$FLAGS_NAME" ]; then
+                    cp "$XDG_CONFIG_HOME/$FLAGS_NAME" "$TMP_FILE"
+                    SEEDED=1
+                else
+                    while IFS=: read -r _ _ _ uhome; do
+                        if [ -f "$uhome/.config/$FLAGS_NAME" ]; then
+                            cp "$uhome/.config/$FLAGS_NAME" "$TMP_FILE"
+                            SEEDED=1
+                            break
+                        fi
+                    done < <(list_login_users)
+                fi
+                [ "$SEEDED" -eq 0 ] && printf '# One flag per line, e.g. --no-sandbox\n' > "$TMP_FILE"
+                OLD_HASH=$(sha256sum < "$TMP_FILE" | cut -d' ' -f1)
+                omarchy-edit "$TMP_FILE"
+                NEW_HASH=$(sha256sum < "$TMP_FILE" | cut -d' ' -f1)
+                if [ "$OLD_HASH" != "$NEW_HASH" ]; then
+                    while IFS=: read -r uname uuid ugid uhome; do
+                        if [ -d "$uhome" ]; then
+                            mkdir -p "$uhome/.config"
+                            chown "$uuid:$ugid" "$uhome/.config" 2>/dev/null || true
+                            cp "$TMP_FILE" "$uhome/.config/$FLAGS_NAME"
+                            chown "$uuid:$ugid" "$uhome/.config/$FLAGS_NAME" 2>/dev/null || true
+                            chmod 644 "$uhome/.config/$FLAGS_NAME"
+                        fi
+                    done < <(list_login_users)
+                    omalauncher notify "App Edit" "Updated $FLAGS_NAME for all login users." >/dev/null 2>&1 || true
+                fi
+                exit 0
+            fi
+
+            edit_wrapper
+        fi
+
+        get_user_info "$TARGET_USER" || fail_msg "Unknown user: $TARGET_USER"
+        TARGET_CFG="$U_HOME/.config"
+
+        if [ -n "$FLAGS_NAME" ]; then
+            TARGET="$TARGET_CFG/$FLAGS_NAME"
+            mkdir -p "$TARGET_CFG"
+            chown "$U_UID:$U_GID" "$TARGET_CFG" 2>/dev/null || true
+            if [ ! -f "$TARGET" ]; then
+                printf '# One flag per line, e.g. --no-sandbox\n' > "$TARGET"
+                chown "$U_UID:$U_GID" "$TARGET" 2>/dev/null || true
+                chmod 644 "$TARGET"
+            fi
+            exec omarchy-edit "$TARGET"
+        fi
+
+        for candidate in "$TARGET_CFG/${CMD_BASE}-flags.conf" "$TARGET_CFG/${ID}-flags.conf"; do
+            if [ -f "$candidate" ]; then
+                exec omarchy-edit "$candidate"
+            fi
+        done
+
+        edit_wrapper
+        ;;
+
+    wrapper)
+        edit_wrapper
+        ;;
+
+    test)
+        echo "=== App Diagnostic: $ID ==="
+        echo "Desktop file : $DESKTOP_FILE"
+        echo "Exec         : $EXEC_LINE"
+        echo "Command      : ${CMD_PATH:-not found}"
+        if [ -n "$CMD_PATH" ] && [ -e "$CMD_PATH" ]; then
+            echo "Type         : $(file -b "$CMD_PATH" 2>/dev/null || echo unknown)"
+            if file -b "$CMD_PATH" 2>/dev/null | grep -q ELF; then
+                MISSING=$(ldd "$CMD_PATH" 2>/dev/null | grep -i "not found" || true)
+                [ -n "$MISSING" ] && printf 'Missing libs :\n%s\n' "$MISSING"
+            fi
+        fi
+        for f in "$XDG_CONFIG_HOME/${CMD_BASE}-flags.conf" "$XDG_CONFIG_HOME/${ID}-flags.conf"; do
+            if [ -f "$f" ]; then
+                echo "Flags ($f):"
+                sed 's/^/  /' "$f"
+            fi
+        done
+        echo ""
+        CLEAN_CMD=$(printf '%s' "$EXEC_LINE" | sed -E 's/ %[fFuUick]//g')
+        echo "Running: $CLEAN_CMD"
+        echo "--- output ---"
+        sh -c "$CLEAN_CMD" 2>&1 || echo "--- exited with status $? ---"
+        echo ""
+        read -r -p "Press Enter to close..." _
+        ;;
+
+    *)
+        echo "Unknown mode: $MODE"
+        exit 1
+        ;;
+esac
