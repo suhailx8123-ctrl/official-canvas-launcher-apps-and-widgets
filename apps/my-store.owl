@@ -1,0 +1,3800 @@
+app "my store" {
+  meta {
+    owl: 32
+    description: "App store for your created and edited apps, widgets, panels, .bak backups, external Git sources, and Trash — featuring Git publishing with previews/README updates and automatic backend file bundling, install, and Undo that the official omalauncher store doesn't support"
+    version: "1.1"
+    license: "MIT"
+    category: "system"
+  }
+
+  icon: """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+    <rect width="256" height="256" rx="56" fill="#1A1B26"/>
+    <rect x="20" y="20" width="216" height="216" rx="44" fill="#24283B"/>
+    <path d="M92 86V70a36 36 0 0 1 72 0v16" fill="none" stroke="currentColor" stroke-width="18" stroke-linecap="round"/>
+    <rect x="52" y="92" width="152" height="122" rx="22" fill="#16161E" fill-opacity="0.45" transform="translate(4 6)"/>
+    <path d="M56 84h144a14 14 0 0 1 14 13l8 96a22 22 0 0 1-22 23H56a22 22 0 0 1-22-23l8-96a14 14 0 0 1 14-13z" fill="#C0CAF5"/>
+    <path d="M38 182l-4 11a22 22 0 0 0 22 23h144a22 22 0 0 0 22-23l-4-11z" fill="#9AA5CE"/>
+    <rect x="56" y="84" width="144" height="24" rx="10" fill="#E0E6FF"/>
+    <circle cx="96" cy="108" r="9" fill="#1A1B26"/>
+    <circle cx="160" cy="108" r="9" fill="#1A1B26"/>
+    <path d="M128 112c4 21 13 30 34 34-21 4-30 13-34 34-4-21-13-30-34-34 21-4 30-13 34-34z" fill="currentColor"/>
+  </svg>"""
+
+  source d = android.drawer
+  source now = clock every 30s
+  source storeData = cmd("sh -c 'exec \"$HOME/.config/omalauncher/widgets/.my-store/store-ctl\" scan'") every 15s json
+
+  state selectedFile = ""
+  state selectedRemoved = false
+  state selectedBak = false
+  state filterTab = "all"
+  state originFilter = "all"
+  state trashFilter = "all"
+  state bakFilter = "all"
+  state extFilter = "all"
+  state sortByMode = "recent"
+  state searchQ = ""
+  state shareLinkInput = ""
+  state sortMenuOpen = false
+  state confirmAction = ""
+  state renameOpen = false
+  state renameTitle = ""
+  state renameFile = ""
+  state viewImage = ""
+  state uploadedPreviews = {} persist
+  state uploadTarget = ""
+  state pickedPhotos = null
+  state inspectData = null
+  state showCodePreview = false
+  state addSourceOpen = false
+  state editSourceId = ""
+  state newSrcKind = "github_repo"
+  state newSrcName = ""
+  state newSrcUrl = ""
+  state newSrcPin = ""
+  state newSrcAuthorName = ""
+  state newSrcAuthorEmail = ""
+  state selectedGitId = "" persist
+  state pushWithPreviews = true persist
+  state pushWithBackends = true persist
+  state installWithBackends = true persist
+  state themeMode = "system" persist
+  state aiPrompt = ""
+  state toast = ""
+  state undoData = null
+  state undoInFlight = false
+  state copyTextTitle = ""
+  state copyTextValue = ""
+  state busyAction = ""
+  state actionOut = null
+
+  source extSearchOut = cmd(filterTab == "sources" && trim(searchQ) != "" ? "sh -c 'exec \"$HOME/.config/omalauncher/widgets/.my-store/store-ctl\" ext-search \"$1\" \"$2\"' _ ${sh(trim(searchQ))} ${sh(extFilter)}" : "echo '{\"ok\":true,\"items\":[]}'") every 30s json
+
+  on pickedPhotos first {
+    if uploadTarget != "" && value != null && len(value) > 0 {
+      let existing = uploadedPreviews[uploadTarget] ?? []
+      let combined = existing + value
+      uploadedPreviews = set(uploadedPreviews, uploadTarget, combined)
+      toast = "Added ${len(value)} preview image(s)"
+    }
+    uploadTarget = ""
+    pickedPhotos = null
+  }
+
+  on actionOut first {
+    if value != null {
+      busyAction = ""
+      let wasUndo = undoInFlight
+      undoInFlight = false
+      let res = parseJson(value)
+      if wasUndo {
+        undoData = null
+        if res != null && res.ok == true {
+          if res.action == "rename" {
+            if (res.oldFile ?? "") != "" && (res.file ?? "") != "" && res.oldFile != res.file {
+              let prevImgs = uploadedPreviews[res.oldFile]
+              if prevImgs != null {
+                uploadedPreviews = remove(set(uploadedPreviews, res.file, prevImgs), res.oldFile)
+              }
+            }
+            if selectedFile == res.oldFile { selectedFile = res.file }
+          } else if res.action == "rename-bak" {
+            if selectedFile == res.oldFile { selectedFile = res.file }
+          }
+          toast = "Undone"
+        } else if res != null && res.error != null {
+          toast = res.error
+        }
+      } else if res != null && res.ok == true {
+        undoData = null
+        if res.action == "edit" {
+          toast = "Opened ${res.file} in editor"
+        } else if res.action == "pin-widget" {
+          if res.already == true {
+            toast = "${res.file} is already on home"
+          } else {
+            toast = ""
+            undoData = { label: "Added ${res.file} to home", kind: "rpc", rpc: "unpin-widget", a1: res.file, a2: "", a3: "" }
+          }
+        } else if res.action == "remove" {
+          selectedFile = ""
+          selectedRemoved = false
+          confirmAction = ""
+          toast = ""
+          undoData = { label: "Moved ${res.file} to Trash", kind: "rpc", rpc: "restore", a1: res.file, a2: "", a3: "" }
+        } else if res.action == "restore" {
+          selectedRemoved = false
+          selectedBak = false
+          filterTab = res.isBak == true ? "bak" : "all"
+          toast = ""
+          undoData = { label: "Restored ${res.file}", kind: "rpc", rpc: res.isBak == true ? "trash-bak" : "remove", a1: res.file, a2: "", a3: "" }
+        } else if res.action == "backup" {
+          toast = ""
+          undoData = { label: "Saved ${res.bak}", kind: "rpc", rpc: "undo-backup", a1: res.file, a2: res.hadBak == true ? "1" : "0", a3: "" }
+        } else if res.action == "rename" {
+          if (res.oldFile ?? "") != "" && (res.file ?? "") != "" && res.oldFile != res.file {
+            let prevImgs = uploadedPreviews[res.oldFile]
+            if prevImgs != null {
+              uploadedPreviews = remove(set(uploadedPreviews, res.file, prevImgs), res.oldFile)
+            }
+          }
+          selectedFile = res.file ?? selectedFile
+          renameOpen = false
+          renameTitle = ""
+          renameFile = ""
+          toast = ""
+          undoData = { label: "Renamed to ${res.name}", kind: "rpc", rpc: "rename", a1: res.file, a2: res.oldName ?? "", a3: res.oldFile ?? "" }
+        } else if res.action == "rename-bak" {
+          selectedFile = res.file ?? selectedFile
+          renameOpen = false
+          renameTitle = ""
+          renameFile = ""
+          toast = ""
+          undoData = { label: "Renamed ${res.file}", kind: "rpc", rpc: "rename-bak", a1: res.file, a2: res.oldName ?? "", a3: res.oldFile ?? "" }
+        } else if res.action == "remove-bak" {
+          selectedFile = ""
+          selectedBak = false
+          selectedRemoved = false
+          confirmAction = ""
+          toast = ""
+          undoData = { label: "Deleted ${res.bak}", kind: "rpc", rpc: "undo-delete-bak", a1: res.bak, a2: "widgets", a3: "" }
+        } else if res.action == "trash-bak" {
+          selectedFile = ""
+          selectedBak = false
+          selectedRemoved = false
+          confirmAction = ""
+          toast = ""
+          undoData = { label: "Moved ${res.bak} to Trash", kind: "rpc", rpc: "restore", a1: res.bak, a2: "", a3: "" }
+        } else if res.action == "delete-removed-bak" {
+          selectedFile = ""
+          selectedBak = false
+          selectedRemoved = false
+          confirmAction = ""
+          toast = ""
+          undoData = { label: "Deleted ${res.bak} forever", kind: "rpc", rpc: "undo-delete-bak", a1: res.bak, a2: "removed", a3: "" }
+        } else if res.action == "uninstall-bak" {
+          confirmAction = ""
+          toast = ""
+          undoData = { label: "Uninstalled ${res.file}", kind: "rpc", rpc: "restore", a1: res.file, a2: "", a3: "" }
+        } else if res.action == "install-bak" {
+          selectedBak = false
+          selectedFile = ""
+          selectedRemoved = false
+          toast = ""
+          undoData = { label: "Installed ${res.file}", kind: "rpc", rpc: "undo-install-bak", a1: res.file, a2: res.savedPrevious ?? "", a3: "" }
+        } else if res.action == "share-link" {
+          if res.url != null {
+            copy(res.url)
+            toast = res.tooBig == true ? "Copied link (over 2.9 KB QR limit)" : "Copied share link to clipboard"
+          }
+        } else if res.action == "ext-sync" {
+          toast = "Synced ${res.totalCatalog ?? 0} external items (${res.updates ?? 0} updates)"
+        } else if res.action == "ext-inspect" {
+          inspectData = res
+          showCodePreview = false
+        } else if res.action == "ext-install" {
+          inspectData = null
+          shareLinkInput = ""
+          toast = ""
+          let instBackTxt = (res.backends ?? 0) > 0 ? " + ${res.backends} backend file(s)" : ""
+          undoData = { label: (res.backedUp == true ? "Updated ${res.file}" : "Installed ${res.file}") + instBackTxt, kind: "rpc", rpc: "ext-undo-install", a1: res.file, a2: res.backedUp == true ? "1" : "0", a3: "" }
+        } else if res.action == "ext-add-source" {
+          if newSrcKind == "personal_git" && (res.id ?? "") != "" {
+            selectedGitId = res.id
+          }
+          addSourceOpen = false
+          editSourceId = ""
+          newSrcName = ""
+          newSrcUrl = ""
+          newSrcPin = ""
+          newSrcAuthorName = ""
+          newSrcAuthorEmail = ""
+          toast = "Saved source: ${res.name}"
+        } else if res.action == "ext-update-source" {
+          addSourceOpen = false
+          editSourceId = ""
+          newSrcName = ""
+          newSrcUrl = ""
+          newSrcPin = ""
+          newSrcAuthorName = ""
+          newSrcAuthorEmail = ""
+          toast = "Updated source: ${res.name}"
+        } else if res.action == "ext-toggle-source" {
+          toast = ""
+          undoData = { label: res.enabled == true ? "Source enabled" : "Source disabled", kind: "rpc", rpc: "ext-toggle-source", a1: res.id, a2: "", a3: "" }
+        } else if res.action == "ext-remove-source" {
+          if selectedGitId == (res.id ?? "") {
+            selectedGitId = ""
+          }
+          toast = ""
+          undoData = { label: "Removed ${res.name ?? 'source'}", kind: "rpc", rpc: "ext-restore-source", a1: "", a2: "", a3: "" }
+        } else if res.action == "ext-publish" {
+          let prevTxt = (res.previews ?? 0) > 0 ? " + ${res.previews} preview(s)" : ""
+          let backTxt = (res.backends ?? 0) > 0 ? " + ${res.backends} backend file(s)" : ""
+          let rdTxt = res.readmeUpdated == true ? " README.md" : ""
+          toast = "Published ${res.file}${prevTxt}${backTxt} to ${res.dest}${rdTxt}"
+        } else if res.action == "ext-launch" {
+          toast = "Launched ${res.name}"
+        } else if res.action == "pick-previews" {
+          toast = (res.added ?? 0) > 0
+            ? "Imported ${res.added} image(s) from files"
+            : ((res.skipped ?? 0) > 0 ? "Skipped non-image file(s)" : "No files selected")
+        } else if res.action == "remove-file-preview" {
+          toast = "Removed preview image"
+        }
+      } else if res != null && res.error != null {
+        undoData = null
+        toast = res.error
+      }
+      refresh()
+    }
+  }
+
+  let allItems = storeData.items ?? []
+  let allRemoved = storeData.removed ?? []
+  let allBak = storeData.bakItems ?? []
+  let stats = storeData.stats ?? {}
+  let drawerApps = d.apps ?? []
+
+  let basePool = filterTab == "removed" ? allRemoved : allItems
+  let tabFiltered = filterTab == "app"
+    ? filter(basePool, x => x.owlType == "app")
+    : (filterTab == "widget"
+      ? filter(basePool, x => x.owlType == "widget")
+      : (filterTab == "ui"
+        ? filter(basePool, x => x.owlType != "app" && x.owlType != "widget")
+        : basePool))
+
+  let originFiltered = (filterTab == "removed" || originFilter == "all")
+    ? tabFiltered
+    : (originFilter == "created"
+      ? filter(tabFiltered, x => x.isCreated == true)
+      : (originFilter == "edited"
+        ? filter(tabFiltered, x => x.isEdited == true)
+        : (originFilter == "store"
+          ? filter(tabFiltered, x => x.isStore == true)
+          : (originFilter == "default"
+            ? filter(tabFiltered, x => x.isDefault == true)
+            : (originFilter == "backedup"
+              ? filter(tabFiltered, x => x.hasBak == true)
+              : filter(tabFiltered, x => x.hasBak != true))))))
+
+  let q = lower(trim(searchQ))
+  let queryFiltered = q == ""
+    ? originFiltered
+    : filter(originFiltered, x =>
+        contains(lower(x.name ?? ""), q) ||
+        contains(lower(x.file ?? ""), q) ||
+        contains(lower(x.description ?? ""), q) ||
+        contains(lower(x.category ?? ""), q) ||
+        contains(lower(x.owlType ?? ""), q) ||
+        contains(lower(x.originLabel ?? ""), q)
+      )
+
+  let shownItems = sortByMode == "name"
+    ? sortBy(queryFiltered, x => lower(x.name ?? x.file ?? ""))
+    : (sortByMode == "kind"
+      ? sortBy(queryFiltered, x => "${x.owlType}:${lower(x.name ?? '')}")
+      : sortBy(queryFiltered, x => -(x.mtime ?? 0)))
+
+  let allApps = filter(allItems, x => x.owlType == "app")
+  let showSpotlight = filterTab == "all" && originFilter == "all" && q == "" && len(shownItems) > 0
+  let spotlightMine = first(filter(shownItems, x => x.file != "my-store.owl" && x.isMine == true && (x.owlType == "widget" || x.owlType == "face" || x.owlType == "wallpaper")))
+  let spotlightNonSelf = first(filter(shownItems, x => x.file != "my-store.owl"))
+  let featuredItem = spotlightMine ?? spotlightNonSelf ?? first(shownItems)
+
+  let listHeading = q != ""
+    ? "Results (${len(shownItems)})"
+    : (originFilter == "created"
+      ? "Created by You (${len(shownItems)})"
+      : (originFilter == "edited"
+        ? "Edited by You (${len(shownItems)})"
+        : (originFilter == "store"
+          ? "Installed from Store (${len(shownItems)})"
+          : (originFilter == "default"
+            ? "Installed by Default (${len(shownItems)})"
+            : (originFilter == "backedup"
+              ? "Backed Up (${len(shownItems)})"
+              : (originFilter == "nobak"
+                ? "Not Backed Up (${len(shownItems)})"
+                : (filterTab == "app"
+                  ? "Apps (${len(shownItems)})"
+                  : (filterTab == "widget"
+                    ? "Widgets (${len(shownItems)})"
+                    : (filterTab == "ui"
+                      ? "UI, Faces & Panels (${len(shownItems)})"
+                      : "All Apps & Widgets (${len(shownItems)})")))))))))
+
+  let trashMine = filter(shownItems, x => x.trashGroup == "mine")
+  let trashStore = filter(shownItems, x => x.trashGroup == "store")
+  let trashDefault = filter(shownItems, x => x.trashGroup == "default")
+  let trashBak = filter(shownItems, x => x.trashGroup == "bak")
+  let trashMineRows = len(trashMine) > 0
+    ? map(trashMine, x => {kind: "item", key: "item:${x.file}:1", item: x})
+    : [{kind: "trashEmpty", key: "trash-empty-mine", text: "No created or edited apps or widgets in Trash."}]
+  let trashStoreRows = len(trashStore) > 0
+    ? map(trashStore, x => {kind: "item", key: "item:${x.file}:1", item: x})
+    : [{kind: "trashEmpty", key: "trash-empty-store", text: "No store apps or widgets in Trash."}]
+  let trashDefaultRows = len(trashDefault) > 0
+    ? map(trashDefault, x => {kind: "item", key: "item:${x.file}:1", item: x})
+    : [{kind: "trashEmpty", key: "trash-empty-default", text: "No default apps or widgets in Trash."}]
+  let trashBakRows = len(trashBak) > 0
+    ? map(trashBak, x => {kind: "item", key: "item:${x.file}:1", item: x})
+    : [{kind: "trashEmpty", key: "trash-empty-bak", text: "No .bak backups in Trash."}]
+  let trashFeed = trashFilter == "mine"
+    ? ([{kind: "listHeader", key: "trash-hdr-mine", title: "Created or Edited by You (${len(trashMine)})"}] + trashMineRows)
+    : (trashFilter == "store"
+      ? ([{kind: "listHeader", key: "trash-hdr-store", title: "Store Apps & Widgets (${len(trashStore)})"}] + trashStoreRows)
+      : (trashFilter == "default"
+        ? ([{kind: "listHeader", key: "trash-hdr-default", title: "Default Apps & Widgets (${len(trashDefault)})"}] + trashDefaultRows)
+        : (trashFilter == "bak"
+          ? ([{kind: "listHeader", key: "trash-hdr-bak", title: "Backups (.bak) (${len(trashBak)})"}] + trashBakRows)
+          : ([{kind: "listHeader", key: "trash-hdr-mine", title: "Created or Edited by You (${len(trashMine)})"}] + trashMineRows +
+             [{kind: "listHeader", key: "trash-hdr-store", title: "Store Apps & Widgets (${len(trashStore)})"}] + trashStoreRows +
+             [{kind: "listHeader", key: "trash-hdr-default", title: "Default Apps & Widgets (${len(trashDefault)})"}] + trashDefaultRows +
+             [{kind: "listHeader", key: "trash-hdr-bak", title: "Backups (.bak) (${len(trashBak)})"}] + trashBakRows))))
+
+  let featRow = showSpotlight && featuredItem != null ? [{kind: "featured", key: "featured", item: featuredItem}] : []
+  let shelfRow = showSpotlight && len(allApps) > 0 ? [{kind: "appsShelf", key: "appsShelf"}] : []
+  let headerRow = [{kind: "listHeader", key: "listHeader", title: listHeading}]
+  let itemRows = len(shownItems) > 0
+    ? map(shownItems, x => {kind: "item", key: "item:${x.file}:${x.inRemoved ? 1 : 0}", item: x})
+    : [{kind: "empty", key: "empty"}]
+
+  // External Sources feed preparation
+  let ext = storeData.external ?? {}
+  let extSources = ext.sources ?? []
+  let extUpdates = ext.updates ?? []
+  let extDevices = ext.devices ?? []
+  let extFolders = ext.folders ?? []
+  let extCatalogAll = ext.catalog ?? []
+  let extLinuxAll = ext.linux ?? []
+
+  let extSearching = filterTab == "sources" && q != ""
+  let extSearched = extSearchOut.items ?? []
+  let extPool = extSearching
+    ? extSearched
+    : (extFilter == "linux"
+      ? extLinuxAll
+      : (extFilter == "updates"
+        ? extUpdates
+        : (extFilter == "all"
+          ? extCatalogAll
+          : filter(extCatalogAll, x => x.sourceKind == extFilter))))
+
+  let extImporterRow = [{kind: "extImporter", key: "extImporter"}]
+  let extSourcesRow = [{kind: "extSourcesMgr", key: "extSourcesMgr"}]
+  let extUpdatesRows = !extSearching && (extFilter == "all" || extFilter == "updates") && len(extUpdates) > 0
+    ? ([{kind: "listHeader", key: "ext-upd-hdr", title: "Updates Available (${len(extUpdates)})"}] +
+       map(extUpdates, u => {kind: "extUpdate", key: "ext-upd:${u.targetFile}", item: u}))
+    : []
+  let extCatalogHeader = [{
+    kind: "listHeader",
+    key: "ext-cat-hdr",
+    title: extFilter == "linux"
+      ? "Linux Desktop & Packages (${extSearching ? len(extPool) : (ext.linuxTotal ?? len(extPool))})"
+      : (extFilter == "updates"
+        ? "Pending Updates (${len(extUpdates)})"
+        : (extSearching ? "Search Results (${len(extPool)})" : "External Catalog (${ext.catalogTotal ?? len(extPool)})"))
+  }]
+  let extCatalogRows = extFilter == "updates"
+    ? (len(extUpdates) == 0 ? [{kind: "trashEmpty", key: "ext-no-upd", text: "All installed store items are up to date (or tap Sync All)."}] : [])
+    : (len(extPool) > 0
+      ? map(extPool, x => {kind: extFilter == "linux" ? "extLinux" : "extItem", key: "ext:${x.id}", item: x})
+      : [{kind: "trashEmpty", key: "ext-empty", text: extSearching ? "No matching external items." : "No items cached yet. Tap Sync All above to fetch from enabled sources."}])
+  let extFeed = extImporterRow + extSourcesRow + extUpdatesRows + extCatalogHeader + extCatalogRows
+
+  // Backups (.bak) feed preparation
+  let bakQueryFiltered = q == ""
+    ? allBak
+    : filter(allBak, x =>
+        contains(lower(x.name ?? ""), q) ||
+        contains(lower(x.bakFile ?? ""), q) ||
+        contains(lower(x.targetFile ?? ""), q) ||
+        contains(lower(x.description ?? ""), q) ||
+        contains(lower(x.owlType ?? ""), q) ||
+        contains(lower(x.where ?? ""), q)
+      )
+  let shownBak = sortByMode == "name"
+    ? sortBy(bakQueryFiltered, x => lower(x.name ?? x.bakFile ?? ""))
+    : (sortByMode == "kind"
+      ? sortBy(bakQueryFiltered, x => "${x.owlType}:${lower(x.name ?? '')}")
+      : sortBy(bakQueryFiltered, x => -(x.mtime ?? 0)))
+  let bakInstalled = filter(shownBak, x => x.bakGroup == "installed")
+  let bakNotInstalled = filter(shownBak, x => x.bakGroup == "not_installed")
+  let bakFork = filter(shownBak, x => x.bakGroup == "fork")
+  let bakInstalledRows = len(bakInstalled) > 0
+    ? map(bakInstalled, x => {kind: "item", key: "bak:${x.bakFile}", item: x})
+    : [{kind: "trashEmpty", key: "bak-empty-inst", text: "No installed .bak files."}]
+  let bakNotInstalledRows = len(bakNotInstalled) > 0
+    ? map(bakNotInstalled, x => {kind: "item", key: "bak:${x.bakFile}", item: x})
+    : [{kind: "trashEmpty", key: "bak-empty-notinst", text: "No uninstalled .bak files."}]
+  let bakForkRows = len(bakFork) > 0
+    ? map(bakFork, x => {kind: "item", key: "bak:${x.bakFile}", item: x})
+    : [{kind: "trashEmpty", key: "bak-empty-fork", text: "No fork or modified .bak files."}]
+  let bakFeed = bakFilter == "installed"
+    ? ([{kind: "listHeader", key: "bak-hdr-inst", title: "Installed (${len(bakInstalled)})"}] + bakInstalledRows)
+    : (bakFilter == "not_installed"
+      ? ([{kind: "listHeader", key: "bak-hdr-notinst", title: "Not Installed (${len(bakNotInstalled)})"}] + bakNotInstalledRows)
+      : (bakFilter == "fork"
+        ? ([{kind: "listHeader", key: "bak-hdr-fork", title: "Fork / Mod (${len(bakFork)})"}] + bakForkRows)
+        : ([{kind: "listHeader", key: "bak-hdr-inst", title: "Installed (${len(bakInstalled)})"}] + bakInstalledRows +
+           [{kind: "listHeader", key: "bak-hdr-notinst", title: "Not Installed (${len(bakNotInstalled)})"}] + bakNotInstalledRows +
+           [{kind: "listHeader", key: "bak-hdr-fork", title: "Fork / Mod (${len(bakFork)})"}] + bakForkRows)))
+
+  let rawFeed = (filterTab == "removed"
+    ? trashFeed
+    : (filterTab == "bak"
+      ? bakFeed
+      : (filterTab == "sources" ? extFeed : (featRow + shelfRow + headerRow + itemRows)))) + [{kind: "inset", key: "inset"}]
+
+  let selItem = selectedFile == ""
+    ? null
+    : (selectedRemoved
+      ? first(filter(allRemoved, x => x.file == selectedFile))
+      : (selectedBak
+        ? first(filter(allBak, x => x.bakFile == selectedFile))
+        : (first(filter(allItems, x => x.file == selectedFile)) ?? first(filter(allRemoved, x => x.file == selectedFile)))))
+
+  let selDrawer = selItem != null && selItem.drawerKey != ""
+    ? first(filter(drawerApps, a => a.key == selItem.drawerKey))
+    : null
+
+  let selActions = selDrawer != null ? (selDrawer.actions ?? []) : []
+  let selCanPinApp = selItem != null && selItem.owlType == "app" && !selItem.inRemoved && contains(selActions, "pin")
+  let selCanShareApp = selItem != null && selItem.owlType == "app" && !selItem.inRemoved && contains(selActions, "share")
+  let selCanVoiceApp = selItem != null && selItem.owlType == "app" && !selItem.inRemoved && contains(selActions, "voice")
+
+  let isDetail = selectedFile != "" && selItem != null
+
+  edge: true
+  title: inspectData != null
+    ? (inspectData.report.meta.name ?? inspectData.targetFile ?? "Safety Review")
+    : (isDetail ? (selItem.name ?? selItem.file) : "My Store")
+  back: copyTextValue != "" || addSourceOpen || renameOpen || inspectData != null || viewImage != "" || confirmAction != "" || isDetail
+  onBack: {
+    if copyTextValue != "" {
+      copyTextValue = ""
+    } else if addSourceOpen {
+      addSourceOpen = false
+    } else if renameOpen {
+      renameOpen = false
+    } else if inspectData != null {
+      inspectData = null
+    } else if viewImage != "" {
+      viewImage = ""
+    } else if confirmAction != "" {
+      confirmAction = ""
+    } else if isDetail {
+      selectedFile = ""
+      selectedRemoved = false
+      selectedBak = false
+      aiPrompt = ""
+      confirmAction = ""
+    }
+  }
+
+  let cBg = themeMode == "light" ? "#F8FAFC" : (themeMode == "dark" ? "#0F1117" : background)
+  let cSurf = themeMode == "light" ? "#FFFFFF" : (themeMode == "dark" ? "#191C26" : surface)
+  let cFg = themeMode == "light" ? "#111827" : (themeMode == "dark" ? "#E5E9F0" : foreground)
+  let cMuted = themeMode == "light" ? "#5F6368" : (themeMode == "dark" ? "#9AA4B2" : muted)
+  let cBorder = themeMode == "light" ? "#D0D7DE" : (themeMode == "dark" ? "#2E3440" : border)
+  let cAccent = themeMode == "light" ? "#0B57D0" : (themeMode == "dark" ? "#7AA2F7" : accent)
+  let cGreen = themeMode == "light" ? "#01875F" : (themeMode == "dark" ? "#4ADE80" : green)
+  let cBlue = themeMode == "light" ? "#1A73E8" : (themeMode == "dark" ? "#7DCFFF" : blue)
+  let cCyan = themeMode == "light" ? "#007B83" : (themeMode == "dark" ? "#2AC3DE" : cyan)
+  let cOrange = themeMode == "light" ? "#D95D00" : (themeMode == "dark" ? "#FF9E64" : orange)
+  let cYellow = themeMode == "light" ? "#B06000" : (themeMode == "dark" ? "#E0AF68" : yellow)
+  let cRed = themeMode == "light" ? "#C5221F" : (themeMode == "dark" ? "#F7768E" : red)
+  let cPurple = themeMode == "light" ? "#7627BB" : (themeMode == "dark" ? "#BB9AF7" : purple)
+  let cMagenta = themeMode == "light" ? "#B80672" : (themeMode == "dark" ? "#C099FF" : magenta)
+
+  component Pill(label, tint = cAccent, bgOpacity = 0.14) {
+    Text {
+      text: label
+      fontSize: 11
+      bold: true
+      color: tint
+      padding: [8, 3]
+      background: alpha(tint, bgOpacity)
+      radius: 10 * corners
+      maxLines: 1
+    }
+  }
+
+  component FilterChip(label, active, count = null) {
+    Row {
+      align: center
+      gap: 5
+      padding: [12, 7]
+      background: active ? cAccent : cSurf
+      radius: 16 * corners
+      border: active ? 0 : 1
+      borderColor: alpha(cBorder, 0.7)
+      Text {
+        text: label
+        fontSize: 13
+        bold: active
+        color: active ? cBg : cFg
+        maxLines: 1
+      }
+      if count != null {
+        Text {
+          text: "${count}"
+          fontSize: 11
+          bold: true
+          color: active ? cBg : cMuted
+          maxLines: 1
+        }
+      }
+    }
+  }
+
+  component ItemThumb(item, drawerEntry, w = 56, h = 56) {
+    let thumbTint = item.isCreated ? cAccent : (item.isEdited ? cGreen : (item.isStore ? cCyan : (item.isDefault ? cPurple : cOrange)))
+    let hasDrawerIcon = item.owlType == "app" && drawerEntry != null && drawerEntry.hasIcon
+    let hasLocalIcon = (item.iconPreview ?? "") != ""
+    let fileFirstObj = first(item.filePreviews ?? [])
+    let uploadedFirst = first(uploadedPreviews[item.file] ?? []) ?? (fileFirstObj != null ? fileFirstObj.src : null)
+    let hasUploadedIcon = !hasDrawerIcon && !hasLocalIcon && uploadedFirst != null
+    Box {
+      width: w
+      height: h
+      align: center
+      clip: true
+      radius: 14 * corners
+      background: (item.owlType == "app" && (hasDrawerIcon || hasLocalIcon) && !d.monochrome) || hasLocalIcon || hasUploadedIcon
+        ? transparent
+        : alpha(thumbTint, 0.12)
+      border: (item.owlType == "app" && (hasDrawerIcon || hasLocalIcon)) ? 0 : 1
+      borderColor: alpha(cBorder, 0.65)
+      if hasDrawerIcon {
+        Image {
+          src: drawerEntry.icon
+          size: d.monochrome ? round(min(w, h) * 0.7) : min(w, h)
+          tint: d.monochrome ? cAccent : null
+          label: item.name
+        }
+      } else if hasLocalIcon {
+        Image {
+          src: item.iconPreview
+          width: w
+          height: h
+          fit: item.iconCover == true ? "cover" : "contain"
+          label: item.name
+        }
+      } else if hasUploadedIcon {
+        Image {
+          src: uploadedFirst
+          width: w
+          height: h
+          fit: cover
+          label: item.name
+        }
+      } else {
+        Column {
+          align: center
+          gap: 1
+          Text {
+            text: upper(take(item.name ?? item.owlType ?? "?", 2))
+            fontSize: round(min(w, h) * 0.34)
+            bold: true
+            color: thumbTint
+          }
+          Text {
+            text: item.owlType ?? "owl"
+            fontSize: 9
+            color: cMuted
+          }
+        }
+      }
+    }
+  }
+
+  component ExtThumb(item, w = 56, h = 56, tint = cCyan) {
+    let hasLoc = (item.previewLocal ?? "") != ""
+    let hasRepoRel = (item.previewRel ?? "") != ""
+    let hasPrRel = (item.previewPrRel ?? "") != ""
+    Box {
+      width: w
+      height: h
+      align: center
+      clip: true
+      radius: 14 * corners
+      background: (hasLoc || hasRepoRel || hasPrRel) ? transparent : alpha(tint, 0.12)
+      border: 1
+      borderColor: alpha(cBorder, 0.65)
+      if hasLoc {
+        Image {
+          src: item.previewLocal
+          width: w
+          height: h
+          fit: cover
+          label: item.name ?? "preview"
+        }
+      } else if hasRepoRel {
+        Image {
+          src: "https://raw.githubusercontent.com/SimonSchubert/omarchy-widgets/HEAD/${item.previewRel}"
+          width: w
+          height: h
+          fit: cover
+          label: item.name ?? "preview"
+        }
+      } else if hasPrRel {
+        Image {
+          src: "https://raw.githubusercontent.com/${item.previewPrRel}"
+          width: w
+          height: h
+          fit: cover
+          label: item.name ?? "preview"
+        }
+      } else {
+        Column {
+          align: center
+          gap: 1
+          Text {
+            text: upper(take(item.name ?? item.owlType ?? "?", 2))
+            fontSize: round(min(w, h) * 0.34)
+            bold: true
+            color: tint
+          }
+          Text {
+            text: item.owlType ?? "owl"
+            fontSize: 9
+            color: cMuted
+          }
+        }
+      }
+    }
+  }
+
+  component StoreActionBtn(glyph, label, tint = cAccent, filled = false) {
+    Row {
+      align: center
+      justify: center
+      gap: 6
+      padding: [12, 9]
+      radius: 14 * corners
+      background: filled ? tint : cSurf
+      border: filled ? 0 : 1
+      borderColor: alpha(cBorder, 0.75)
+      Text { text: glyph; fontSize: 14; bold: true; color: filled ? cBg : tint }
+      Text { text: label; fontSize: 13; bold: true; color: filled ? cBg : cFg; maxLines: 1 }
+    }
+  }
+
+  component SpecRow(label, value, mono = false, valueColor = cFg) {
+    Row {
+      fill: width
+      align: center
+      gap: 10
+      padding: [14, 9]
+      ripple: false
+      onLongPress: {
+        let vStr = "${value ?? ''}"
+        if trim(vStr) != "" && vStr != "—" {
+          copyTextTitle = label
+          copyTextValue = vStr
+          haptic("light")
+        }
+      }
+      Text { text: label; style: small; color: cMuted; width: 112 }
+      Text {
+        text: value ?? "—"
+        font: mono ? "mono" : "sans"
+        fontSize: mono ? 12 : 13
+        color: valueColor
+        weight: 1
+        align: end
+      }
+    }
+  }
+
+  Box {
+    fill: true
+    background: cBg
+
+    // ===================== STOREFRONT VIEW =====================
+    if !isDetail {
+      Column {
+        fill: true
+        gap: 0
+
+        // Sticky Store Header + Search + Filters
+        Column {
+          fill: width
+          gap: 8
+          padding: [12, 6, 12, 10]
+          background: cBg
+
+          Row {
+            fill: width
+            align: center
+            gap: 8
+            Column {
+              weight: 1
+              gap: 1
+              Text {
+                text: storeData == null
+                  ? "Scanning your library…"
+                  : "${stats.totalMine ?? 0} yours · ${stats.store ?? 0} store · ${stats.default ?? 0} default"
+                style: small
+                color: cMuted
+                maxLines: 1
+              }
+            }
+            if (stats.errors ?? 0) > 0 {
+              Pill { label: "${stats.errors} err"; tint: cRed }
+            }
+            Row {
+              align: center
+              gap: 4
+              padding: [10, 6]
+              radius: 12 * corners
+              background: cSurf
+              border: 1
+              borderColor: alpha(cBorder, 0.7)
+              onTap: sortMenuOpen = true
+              Text { text: sortByMode == "recent" ? "Recent" : (sortByMode == "name" ? "A–Z" : "Kind"); fontSize: 12; color: cFg }
+              Text { text: "▾"; fontSize: 11; color: cMuted }
+              Popup {
+                visible: sortMenuOpen
+                position: below
+                align: end
+                onDismiss: sortMenuOpen = false
+                width: 170
+                gap: 0
+                background: cSurf
+                border: 1
+                borderColor: cBorder
+                Text { text: "Recently modified"; fontSize: 14; color: sortByMode == "recent" ? cAccent : cFg; padding: [12, 10]; fill: width; onTap: { sortByMode = "recent"; sortMenuOpen = false } }
+                Text { text: "Name (A–Z)"; fontSize: 14; color: sortByMode == "name" ? cAccent : cFg; padding: [12, 10]; fill: width; onTap: { sortByMode = "name"; sortMenuOpen = false } }
+                Text { text: "Type (App / Widget)"; fontSize: 14; color: sortByMode == "kind" ? cAccent : cFg; padding: [12, 10]; fill: width; onTap: { sortByMode = "kind"; sortMenuOpen = false } }
+              }
+            }
+            Row {
+              align: center
+              gap: 4
+              padding: [10, 6]
+              radius: 12 * corners
+              background: cSurf
+              border: 1
+              borderColor: alpha(cBorder, 0.7)
+              onTap: {
+                let nextMode = themeMode == "system" ? "light" : (themeMode == "light" ? "dark" : "system")
+                themeMode = nextMode
+                undoData = null
+                toast = "Theme: ${nextMode == 'system' ? 'System' : (nextMode == 'light' ? 'Light' : 'Dark')}"
+                haptic("light")
+              }
+              Text {
+                text: themeMode == "light" ? "☀ Light" : (themeMode == "dark" ? "☾ Dark" : "◐ System")
+                fontSize: 12
+                color: cFg
+              }
+            }
+            Row {
+              align: center
+              padding: [10, 6]
+              radius: 12 * corners
+              background: cSurf
+              border: 1
+              borderColor: alpha(cBorder, 0.7)
+              onTap: { haptic("light"); refresh(); toast = "Refreshed library" }
+              Text { text: "↻"; fontSize: 14; bold: true; color: cAccent }
+            }
+          }
+
+          // Search Box
+          Row {
+            fill: width
+            align: center
+            gap: 8
+            padding: [12, 4]
+            background: cSurf
+            radius: 16 * corners
+            border: 1
+            borderColor: alpha(cBorder, 0.75)
+            Text { text: "⌕"; fontSize: 16; color: cMuted }
+            Input {
+              color: cFg
+              text: searchQ
+              placeholder: "Search all apps, widgets, faces…"
+              underline: false
+              weight: 1
+              onChange: searchQ = value
+            }
+            if searchQ != "" {
+              Text {
+                text: "✕"
+                fontSize: 14
+                color: cMuted
+                padding: [6, 4]
+                onTap: searchQ = ""
+              }
+            }
+          }
+
+          // Category Tabs
+          Row {
+            fill: width
+            scroll: true
+            gap: 6
+            Box {
+              onTap: { filterTab = "all"; haptic("light") }
+              FilterChip { label: "All"; active: filterTab == "all"; count: stats.totalAll }
+            }
+            Box {
+              onTap: { filterTab = "app"; haptic("light") }
+              FilterChip { label: "Apps"; active: filterTab == "app"; count: stats.apps }
+            }
+            Box {
+              onTap: { filterTab = "widget"; haptic("light") }
+              FilterChip { label: "Widgets"; active: filterTab == "widget"; count: stats.widgets }
+            }
+            Box {
+              onTap: { filterTab = "ui"; haptic("light") }
+              FilterChip { label: "UI & Faces"; active: filterTab == "ui"; count: stats.other }
+            }
+            Box {
+              onTap: { filterTab = "sources"; haptic("light") }
+              FilterChip { label: "Sources"; active: filterTab == "sources"; count: stats.updates ?? 0 }
+            }
+            if (stats.bakTotal ?? 0) > 0 || filterTab == "bak" {
+              Box {
+                onTap: { filterTab = "bak"; haptic("light") }
+                FilterChip { label: ".bak"; active: filterTab == "bak"; count: stats.bakTotal ?? 0 }
+              }
+            }
+            if (stats.removed ?? 0) > 0 || filterTab == "removed" {
+              Box {
+                onTap: { filterTab = "removed"; haptic("light") }
+                FilterChip { label: "Trash"; active: filterTab == "removed"; count: stats.removed }
+              }
+            }
+          }
+
+          // Origin Sub-filter (Created / Edited / Store / Default) or Sources / Trash Sub-filter
+          if filterTab == "sources" {
+            Row {
+              fill: width
+              scroll: true
+              gap: 6
+              align: center
+              Text { text: "Feed:"; style: label; color: cMuted }
+              Row {
+                align: center
+                padding: [10, 4]
+                radius: 12 * corners
+                background: extFilter == "all" ? alpha(cAccent, 0.16) : transparent
+                onTap: extFilter = "all"
+                Text { text: "All"; fontSize: 12; bold: extFilter == "all"; color: extFilter == "all" ? cAccent : cMuted }
+              }
+              Row {
+                align: center
+                padding: [10, 4]
+                radius: 12 * corners
+                background: extFilter == "updates" ? alpha(cYellow, 0.16) : transparent
+                onTap: extFilter = "updates"
+                Text { text: "Updates (${stats.updates ?? 0})"; fontSize: 12; bold: extFilter == "updates"; color: extFilter == "updates" ? cYellow : cMuted }
+              }
+              Row {
+                align: center
+                padding: [10, 4]
+                radius: 12 * corners
+                background: extFilter == "official" ? alpha(cCyan, 0.16) : transparent
+                onTap: extFilter = "official"
+                Text { text: "Official"; fontSize: 12; bold: extFilter == "official"; color: extFilter == "official" ? cCyan : cMuted }
+              }
+              Row {
+                align: center
+                padding: [10, 4]
+                radius: 12 * corners
+                background: extFilter == "pr" ? alpha(cMagenta, 0.16) : transparent
+                onTap: extFilter = "pr"
+                Text { text: "PRs"; fontSize: 12; bold: extFilter == "pr"; color: extFilter == "pr" ? cMagenta : cMuted }
+              }
+              Row {
+                align: center
+                padding: [10, 4]
+                radius: 12 * corners
+                background: extFilter == "personal" ? alpha(cGreen, 0.16) : transparent
+                onTap: extFilter = "personal"
+                Text { text: "Personal"; fontSize: 12; bold: extFilter == "personal"; color: extFilter == "personal" ? cGreen : cMuted }
+              }
+              Row {
+                align: center
+                padding: [10, 4]
+                radius: 12 * corners
+                background: extFilter == "custom" ? alpha(cBlue, 0.16) : transparent
+                onTap: extFilter = "custom"
+                Text { text: "Custom"; fontSize: 12; bold: extFilter == "custom"; color: extFilter == "custom" ? cBlue : cMuted }
+              }
+              Row {
+                align: center
+                padding: [10, 4]
+                radius: 12 * corners
+                background: extFilter == "device" ? alpha(cPurple, 0.16) : transparent
+                onTap: extFilter = "device"
+                Text { text: "Devices"; fontSize: 12; bold: extFilter == "device"; color: extFilter == "device" ? cPurple : cMuted }
+              }
+              Row {
+                align: center
+                padding: [10, 4]
+                radius: 12 * corners
+                background: extFilter == "folder" ? alpha(cOrange, 0.16) : transparent
+                onTap: extFilter = "folder"
+                Text { text: "Folders"; fontSize: 12; bold: extFilter == "folder"; color: extFilter == "folder" ? cOrange : cMuted }
+              }
+              Row {
+                align: center
+                padding: [10, 4]
+                radius: 12 * corners
+                background: extFilter == "linux" ? alpha(cGreen, 0.16) : transparent
+                onTap: extFilter = "linux"
+                Text { text: "Linux & Pkgs"; fontSize: 12; bold: extFilter == "linux"; color: extFilter == "linux" ? cGreen : cMuted }
+              }
+            }
+          } else if filterTab == "bak" {
+            Row {
+              fill: width
+              scroll: true
+              gap: 6
+              align: center
+              Text { text: "Backups:"; style: label; color: cMuted }
+              Row {
+                align: center
+                padding: [10, 4]
+                radius: 12 * corners
+                background: bakFilter == "all" ? alpha(cAccent, 0.16) : transparent
+                onTap: bakFilter = "all"
+                Text { text: "All (${stats.bakTotal ?? 0})"; fontSize: 12; bold: bakFilter == "all"; color: bakFilter == "all" ? cAccent : cMuted }
+              }
+              Row {
+                align: center
+                padding: [10, 4]
+                radius: 12 * corners
+                background: bakFilter == "installed" ? alpha(cGreen, 0.16) : transparent
+                onTap: bakFilter = "installed"
+                Text { text: "Installed (${stats.bakInstalled ?? 0})"; fontSize: 12; bold: bakFilter == "installed"; color: bakFilter == "installed" ? cGreen : cMuted }
+              }
+              Row {
+                align: center
+                padding: [10, 4]
+                radius: 12 * corners
+                background: bakFilter == "not_installed" ? alpha(cCyan, 0.16) : transparent
+                onTap: bakFilter = "not_installed"
+                Text { text: "Not Installed (${stats.bakNotInstalled ?? 0})"; fontSize: 12; bold: bakFilter == "not_installed"; color: bakFilter == "not_installed" ? cCyan : cMuted }
+              }
+              Row {
+                align: center
+                padding: [10, 4]
+                radius: 12 * corners
+                background: bakFilter == "fork" ? alpha(cOrange, 0.16) : transparent
+                onTap: bakFilter = "fork"
+                Text { text: "Fork / Mod (${stats.bakFork ?? 0})"; fontSize: 12; bold: bakFilter == "fork"; color: bakFilter == "fork" ? cOrange : cMuted }
+              }
+            }
+          } else if filterTab != "removed" {
+            Row {
+              fill: width
+              scroll: true
+              gap: 6
+              align: center
+              Text { text: "Origin:"; style: label; color: cMuted }
+              Row {
+                align: center
+                padding: [10, 4]
+                radius: 12 * corners
+                background: originFilter == "all" ? alpha(cAccent, 0.16) : transparent
+                onTap: originFilter = "all"
+                Text { text: "All"; fontSize: 12; bold: originFilter == "all"; color: originFilter == "all" ? cAccent : cMuted }
+              }
+              Row {
+                align: center
+                padding: [10, 4]
+                radius: 12 * corners
+                background: originFilter == "created" ? alpha(cAccent, 0.16) : transparent
+                onTap: originFilter = "created"
+                Text { text: "Created (${stats.created ?? 0})"; fontSize: 12; bold: originFilter == "created"; color: originFilter == "created" ? cAccent : cMuted }
+              }
+              Row {
+                align: center
+                padding: [10, 4]
+                radius: 12 * corners
+                background: originFilter == "edited" ? alpha(cGreen, 0.16) : transparent
+                onTap: originFilter = "edited"
+                Text { text: "Edited (${stats.edited ?? 0})"; fontSize: 12; bold: originFilter == "edited"; color: originFilter == "edited" ? cGreen : cMuted }
+              }
+              Row {
+                align: center
+                padding: [10, 4]
+                radius: 12 * corners
+                background: originFilter == "store" ? alpha(cCyan, 0.16) : transparent
+                onTap: originFilter = "store"
+                Text { text: "Store (${stats.store ?? 0})"; fontSize: 12; bold: originFilter == "store"; color: originFilter == "store" ? cCyan : cMuted }
+              }
+              Row {
+                align: center
+                padding: [10, 4]
+                radius: 12 * corners
+                background: originFilter == "default" ? alpha(cPurple, 0.16) : transparent
+                onTap: originFilter = "default"
+                Text { text: "Default (${stats.default ?? 0})"; fontSize: 12; bold: originFilter == "default"; color: originFilter == "default" ? cPurple : cMuted }
+              }
+              Row {
+                align: center
+                padding: [10, 4]
+                radius: 12 * corners
+                background: originFilter == "backedup" ? alpha(cGreen, 0.16) : transparent
+                onTap: originFilter = "backedup"
+                Text { text: "Backed Up (${stats.backedUp ?? 0})"; fontSize: 12; bold: originFilter == "backedup"; color: originFilter == "backedup" ? cGreen : cMuted }
+              }
+              Row {
+                align: center
+                padding: [10, 4]
+                radius: 12 * corners
+                background: originFilter == "nobak" ? alpha(cOrange, 0.16) : transparent
+                onTap: originFilter = "nobak"
+                Text { text: "Not Backed Up (${stats.notBackedUp ?? 0})"; fontSize: 12; bold: originFilter == "nobak"; color: originFilter == "nobak" ? cOrange : cMuted }
+              }
+            }
+          } else {
+            Row {
+              fill: width
+              scroll: true
+              gap: 6
+              align: center
+              Text { text: "Section:"; style: label; color: cMuted }
+              Row {
+                align: center
+                padding: [10, 4]
+                radius: 12 * corners
+                background: trashFilter == "all" ? alpha(cAccent, 0.16) : transparent
+                onTap: trashFilter = "all"
+                Text { text: "All (${stats.removed ?? 0})"; fontSize: 12; bold: trashFilter == "all"; color: trashFilter == "all" ? cAccent : cMuted }
+              }
+              Row {
+                align: center
+                padding: [10, 4]
+                radius: 12 * corners
+                background: trashFilter == "mine" ? alpha(cAccent, 0.16) : transparent
+                onTap: trashFilter = "mine"
+                Text { text: "Created / Edited (${stats.removedMine ?? 0})"; fontSize: 12; bold: trashFilter == "mine"; color: trashFilter == "mine" ? cAccent : cMuted }
+              }
+              Row {
+                align: center
+                padding: [10, 4]
+                radius: 12 * corners
+                background: trashFilter == "store" ? alpha(cOrange, 0.16) : transparent
+                onTap: trashFilter = "store"
+                Text { text: "Store (${stats.removedStore ?? 0})"; fontSize: 12; bold: trashFilter == "store"; color: trashFilter == "store" ? cOrange : cMuted }
+              }
+              Row {
+                align: center
+                padding: [10, 4]
+                radius: 12 * corners
+                background: trashFilter == "default" ? alpha(cPurple, 0.16) : transparent
+                onTap: trashFilter = "default"
+                Text { text: "Default (${stats.removedDefault ?? 0})"; fontSize: 12; bold: trashFilter == "default"; color: trashFilter == "default" ? cPurple : cMuted }
+              }
+              Row {
+                align: center
+                padding: [10, 4]
+                radius: 12 * corners
+                background: trashFilter == "bak" ? alpha(cCyan, 0.16) : transparent
+                onTap: trashFilter = "bak"
+                Text { text: ".bak (${stats.removedBak ?? 0})"; fontSize: 12; bold: trashFilter == "bak"; color: trashFilter == "bak" ? cCyan : cMuted }
+              }
+            }
+          }
+        }
+
+        Spacer { height: 1; fill: width; background: alpha(cBorder, 0.5) }
+
+        // Scrollable Storefront Feed
+        Column {
+          lazy: true
+          weight: 1
+          fill: width
+          gap: 10
+          padding: [12, 10, 12, 0]
+          onPull: refresh()
+
+          for row in rawFeed key row.key {
+            if row.kind == "featured" {
+              let fItem = row.item
+              let fDrawer = fItem.drawerKey != "" ? first(filter(drawerApps, a => a.key == fItem.drawerKey)) : null
+              Column {
+                fill: width
+                gap: 0
+                radius: 18 * corners
+                clip: true
+                background: cSurf
+                border: 1
+                borderColor: alpha(fItem.isCreated ? cAccent : cGreen, 0.45)
+                onTap: { selectedFile = fItem.file; selectedRemoved = false }
+
+                Row {
+                  fill: width
+                  padding: [14, 10, 14, 0]
+                  align: center
+                  gap: 8
+                  Pill {
+                    label: fItem.isCreated ? "FEATURED · CREATED" : "FEATURED · EDITED"
+                    tint: fItem.isCreated ? cAccent : cGreen
+                  }
+                  Spacer { weight: 1 }
+                  Text { text: fmtAgo(fItem.mtime, now); fontSize: 11; color: cMuted }
+                }
+
+                Row {
+                  fill: width
+                  align: center
+                  gap: 12
+                  padding: [14, 12]
+                  ItemThumb { item: fItem; drawerEntry: fDrawer; w: 54; h: 54 }
+                  Column {
+                    weight: 1
+                    gap: 3
+                    Row {
+                      fill: width
+                      align: center
+                      gap: 6
+                      Text { text: fItem.name ?? fItem.file; fontSize: 17; bold: true; color: cFg; maxLines: 1 }
+                      if fItem.version != "" {
+                        Text { text: "v${fItem.version}"; fontSize: 11; color: cMuted }
+                      }
+                    }
+                    Text {
+                      text: fItem.description != "" ? fItem.description : "${fItem.owlType} · ${fItem.file}"
+                      style: small
+                      color: cMuted
+                      maxLines: 2
+                    }
+                    Row {
+                      fill: width
+                      gap: 6
+                      align: center
+                      Pill { label: fItem.owlType; tint: cBlue }
+                      Text { text: fItem.where ?? ""; fontSize: 11; color: cMuted; maxLines: 1 }
+                    }
+                  }
+                  if fItem.owlType == "app" {
+                    Row {
+                      align: center
+                      padding: [14, 8]
+                      radius: 16 * corners
+                      background: cAccent
+                      onTap: open(fDrawer != null ? fDrawer.key : fItem.drawerKey)
+                      Text { text: "Open"; fontSize: 13; bold: true; color: cBg }
+                    }
+                  } else {
+                    Row {
+                      align: center
+                      padding: [12, 8]
+                      radius: 16 * corners
+                      background: alpha(cAccent, 0.16)
+                      Text { text: "View"; fontSize: 13; bold: true; color: cAccent }
+                    }
+                  }
+                }
+              }
+            } else if row.kind == "appsShelf" {
+              Column {
+                fill: width
+                gap: 8
+                padding: [0, 4, 0, 2]
+                Row {
+                  fill: width
+                  align: center
+                  Text { text: "Apps (${len(allApps)})"; fontSize: 15; bold: true; color: cFg; weight: 1 }
+                  Text {
+                    text: "See all ›"
+                    fontSize: 13
+                    color: cAccent
+                    onTap: filterTab = "app"
+                  }
+                }
+                Row {
+                  fill: width
+                  scroll: true
+                  gap: 10
+                  for appIt in allApps key appIt.file {
+                    let aDrawer = first(filter(drawerApps, a => a.key == appIt.drawerKey))
+                    let aTint = appIt.isCreated ? cAccent : (appIt.isEdited ? cGreen : (appIt.isStore ? cCyan : cPurple))
+                    Column {
+                      width: 148
+                      gap: 8
+                      padding: 12
+                      radius: 16 * corners
+                      background: cSurf
+                      border: 1
+                      borderColor: alpha(cBorder, 0.7)
+                      onTap: { selectedFile = appIt.file; selectedRemoved = false }
+                      Row {
+                        fill: width
+                        align: top
+                        ItemThumb { item: appIt; drawerEntry: aDrawer; w: 50; h: 50 }
+                        Spacer { weight: 1 }
+                        Pill {
+                          label: appIt.badge
+                          tint: aTint
+                        }
+                      }
+                      Column {
+                        fill: width
+                        gap: 2
+                        Text { text: appIt.name ?? appIt.file; fontSize: 14; bold: true; color: cFg; maxLines: 1 }
+                        Text {
+                          text: appIt.description != "" ? appIt.description : appIt.file
+                          fontSize: 11
+                          color: cMuted
+                          maxLines: 2
+                          minLines: 2
+                        }
+                      }
+                      Row {
+                        fill: width
+                        justify: center
+                        align: center
+                        padding: [10, 7]
+                        radius: 12 * corners
+                        background: alpha(cAccent, 0.16)
+                        onTap: {
+                          if appIt.file == "my-store.owl" {
+                            selectedFile = appIt.file
+                            selectedRemoved = false
+                          } else {
+                            open(aDrawer != null ? aDrawer.key : appIt.drawerKey)
+                          }
+                        }
+                        Text { text: appIt.file == "my-store.owl" ? "Details" : "Open"; fontSize: 12; bold: true; color: cAccent }
+                      }
+                    }
+                  }
+                }
+              }
+            } else if row.kind == "listHeader" {
+              Row {
+                fill: width
+                align: center
+                padding: [2, 4, 2, 0]
+                Text { text: row.title; fontSize: 15; bold: true; color: cFg; weight: 1 }
+              }
+            } else if row.kind == "item" {
+              let it = row.item
+              let itDrawer = it.drawerKey != "" ? first(filter(drawerApps, a => a.key == it.drawerKey)) : null
+              let badgeTint = it.inRemoved
+                ? (it.trashGroup == "mine" ? cAccent : (it.trashGroup == "default" ? cPurple : (it.trashGroup == "bak" ? cCyan : cOrange)))
+                : (it.isBak
+                  ? (it.bakGroup == "installed" ? cGreen : (it.bakGroup == "fork" ? cOrange : cCyan))
+                  : (it.isCreated ? cAccent : (it.isEdited ? cGreen : (it.isStore ? cCyan : cPurple))))
+              Column {
+                fill: width
+                gap: 8
+                padding: 12
+                radius: 16 * corners
+                background: cSurf
+                border: 1
+                borderColor: it.compiles == false ? alpha(cRed, 0.65) : alpha(cBorder, 0.7)
+                onTap: { selectedFile = it.file; selectedRemoved = it.inRemoved == true; selectedBak = it.isBak == true }
+
+                Row {
+                  fill: width
+                  align: center
+                  gap: 12
+                  ItemThumb { item: it; drawerEntry: itDrawer; w: 62; h: 62 }
+
+                  Column {
+                    weight: 1
+                    gap: 3
+                    Row {
+                      fill: width
+                      align: center
+                      gap: 6
+                      Text { text: it.name ?? it.file; fontSize: 16; bold: true; color: cFg; maxLines: 1; weight: 1 }
+                      if it.hasUpdate == true {
+                        Pill { label: "update"; tint: cYellow }
+                      }
+                      if it.compiles == false {
+                        Pill { label: "error"; tint: cRed }
+                      }
+                      Pill { label: it.badge; tint: badgeTint }
+                    }
+                    Text {
+                      text: it.description != "" ? it.description : "${it.file} · ${it.lines} lines"
+                      style: small
+                      color: cMuted
+                      maxLines: 2
+                    }
+                    Row {
+                      fill: width
+                      align: center
+                      gap: 6
+                      Pill { label: it.owlType; tint: cBlue; bgOpacity: 0.12 }
+                      if !it.inRemoved && !it.isBak {
+                        if it.hasBak == true {
+                          Pill {
+                            label: it.bakUpToDate == true ? ".bak ✓" : ".bak outdated"
+                            tint: it.bakUpToDate == true ? cGreen : cYellow
+                            bgOpacity: 0.14
+                          }
+                        } else {
+                          Pill { label: "no .bak"; tint: cMuted; bgOpacity: 0.12 }
+                        }
+                      }
+                      if it.isBak == true && (it.diff ?? {}).hasDiff == true {
+                        Pill { label: "+${it.diff.added}/-${it.diff.removed}"; tint: cOrange }
+                      } else if it.version != "" {
+                        Text { text: "v${it.version}"; fontSize: 11; color: cMuted }
+                      }
+                      Text { text: "· ${it.where}"; fontSize: 11; color: cMuted; maxLines: 1; weight: 1 }
+                      Text { text: fmtAgo(it.mtime, now); fontSize: 11; color: cMuted }
+                    }
+                  }
+
+                  if it.inRemoved == true {
+                    Row {
+                      align: center
+                      padding: [12, 8]
+                      radius: 14 * corners
+                      background: alpha(cGreen, 0.16)
+                      onTap: {
+                        busyAction = it.file
+                        actionOut = run("sh -c 'exec \"$HOME/.config/omalauncher/widgets/.my-store/store-ctl\" restore \"$1\"' _ ${sh(it.file)}")
+                      }
+                      Text { text: "Restore"; fontSize: 12; bold: true; color: cGreen }
+                    }
+                  } else if it.isBak == true {
+                    let canUninst = it.bakGroup == "installed" && !it.protected
+                    let bCol = canUninst ? cRed : (it.bakGroup == "not_installed" ? cCyan : (it.bakGroup == "fork" ? cOrange : cGreen))
+                    Row {
+                      align: center
+                      padding: [12, 8]
+                      radius: 14 * corners
+                      background: alpha(bCol, 0.16)
+                      onTap: {
+                        busyAction = it.bakFile
+                        if canUninst {
+                          actionOut = run("sh -c 'exec \"$HOME/.config/omalauncher/widgets/.my-store/store-ctl\" uninstall-bak \"$1\"' _ ${sh(it.bakFile)}")
+                        } else {
+                          actionOut = run("sh -c 'exec \"$HOME/.config/omalauncher/widgets/.my-store/store-ctl\" install-bak \"$1\" replace' _ ${sh(it.bakFile)}")
+                        }
+                      }
+                      Text {
+                        text: busyAction == it.bakFile ? "…" : (canUninst ? "Uninstall" : (it.exactActiveExists != true ? "Install" : (it.bakGroup == "fork" ? "Restore" : "Reinstall")))
+                        fontSize: 12
+                        bold: true
+                        color: bCol
+                      }
+                    }
+                  } else if it.owlType == "app" && it.file != "my-store.owl" {
+                    Row {
+                      align: center
+                      padding: [14, 8]
+                      radius: 14 * corners
+                      background: cAccent
+                      onTap: open(itDrawer != null ? itDrawer.key : it.drawerKey)
+                      Text { text: "Open"; fontSize: 12; bold: true; color: cBg }
+                    }
+                  } else {
+                    Text { text: "›"; fontSize: 22; color: cMuted; padding: [4, 0] }
+                  }
+                }
+              }
+            } else if row.kind == "extImporter" {
+              Column {
+                fill: width
+                gap: 8
+                padding: 12
+                radius: 16 * corners
+                background: cSurf
+                border: 1
+                borderColor: alpha(cAccent, 0.45)
+                Text { text: "Import Share Link / URL"; fontSize: 14; bold: true; color: cFg }
+                Row {
+                  fill: width
+                  align: center
+                  gap: 8
+                  padding: [10, 4]
+                  radius: 12 * corners
+                  background: cBg
+                  border: 1
+                  borderColor: alpha(cBorder, 0.7)
+                  Input {
+                    color: cFg
+                    text: shareLinkInput
+                    placeholder: "Paste owl1., dpaste., or .owl URL…"
+                    underline: false
+                    weight: 1
+                    onChange: shareLinkInput = value
+                    onSubmit: {
+                      if trim(value) != "" {
+                        busyAction = "inspect"
+                        actionOut = run("sh -c 'exec \"$HOME/.config/omalauncher/widgets/.my-store/store-ctl\" ext-inspect share_link \"$1\"' _ ${sh(trim(value))}")
+                      }
+                    }
+                  }
+                  Row {
+                    align: center
+                    padding: [12, 7]
+                    radius: 10 * corners
+                    background: trim(shareLinkInput) != "" ? cAccent : alpha(cMuted, 0.2)
+                    onTap: {
+                      if trim(shareLinkInput) != "" {
+                        busyAction = "inspect"
+                        toast = "Inspecting link…"
+                        actionOut = run("sh -c 'exec \"$HOME/.config/omalauncher/widgets/.my-store/store-ctl\" ext-inspect share_link \"$1\"' _ ${sh(trim(shareLinkInput))}")
+                      }
+                    }
+                    Text {
+                      text: busyAction == "inspect" ? "…" : "Inspect"
+                      fontSize: 12
+                      bold: true
+                      color: trim(shareLinkInput) != "" ? cBg : cFg
+                    }
+                  }
+                }
+              }
+            } else if row.kind == "extSourcesMgr" {
+              Column {
+                fill: width
+                gap: 8
+                padding: 12
+                radius: 16 * corners
+                background: cSurf
+                border: 1
+                borderColor: alpha(cBorder, 0.7)
+                Row {
+                  fill: width
+                  align: center
+                  gap: 6
+                  Column {
+                    weight: 1
+                    gap: 1
+                    Text { text: "External Sources"; fontSize: 15; bold: true; color: cFg }
+                    Text {
+                      text: (ext.syncedAt ?? 0) > 0 ? "Last sync ${fmtAgo(ext.syncedAt, now)}" : "Not synced yet"
+                      fontSize: 11
+                      color: cMuted
+                    }
+                  }
+                  Row {
+                    align: center
+                    padding: [10, 6]
+                    radius: 12 * corners
+                    background: alpha(cAccent, 0.16)
+                    onTap: {
+                      busyAction = "ext-sync"
+                      toast = "Syncing external sources…"
+                      actionOut = run("sh -c 'exec \"$HOME/.config/omalauncher/widgets/.my-store/store-ctl\" ext-sync'")
+                    }
+                    Text { text: busyAction == "ext-sync" ? "Syncing…" : "↻ Sync All"; fontSize: 12; bold: true; color: cAccent }
+                  }
+                  Row {
+                    align: center
+                    padding: [10, 6]
+                    radius: 12 * corners
+                    background: cAccent
+                    onTap: {
+                      editSourceId = ""
+                      newSrcKind = "github_repo"
+                      newSrcName = ""
+                      newSrcUrl = ""
+                      newSrcPin = ""
+                      newSrcAuthorName = ""
+                      newSrcAuthorEmail = ""
+                      addSourceOpen = true
+                    }
+                    Text { text: "+ Add"; fontSize: 12; bold: true; color: cBg }
+                  }
+                }
+                for src in extSources key src.id {
+                  Row {
+                    fill: width
+                    align: center
+                    gap: 8
+                    padding: [8, 6]
+                    radius: 10 * corners
+                    background: alpha(cBg, 0.55)
+                    Column {
+                      weight: 1
+                      gap: 1
+                      Row {
+                        fill: width
+                        align: center
+                        gap: 6
+                        Text { text: src.name; fontSize: 13; bold: true; color: src.enabled ? cFg : cMuted; maxLines: 1; weight: 1 }
+                        if src.kind == "personal_git" {
+                          Pill { label: "↑${src.pushedCount ?? 0}"; tint: src.enabled ? cGreen : cMuted }
+                          Pill { label: "↓${src.pulledCount ?? src.count ?? 0}"; tint: src.enabled ? cCyan : cMuted }
+                        } else {
+                          Pill { label: "${src.count ?? 0}"; tint: src.enabled ? cCyan : cMuted }
+                        }
+                      }
+                      if (src.lastError ?? "") != "" {
+                        Text {
+                          text: src.lastError
+                          fontSize: 10
+                          color: cRed
+                          maxLines: 1
+                          ripple: false
+                          onLongPress: { copyTextTitle = "${src.name} Error"; copyTextValue = src.lastError; haptic("light") }
+                        }
+                      } else if src.kind == "personal_git" && (src.url ?? "") == "" {
+                        Text {
+                          text: "Tap to configure your GitHub / Git repo URL"
+                          fontSize: 10
+                          color: cAccent
+                          onTap: {
+                            editSourceId = src.id
+                            newSrcKind = "personal_git"
+                            newSrcName = src.name ?? "Personal Cloud Git Repo"
+                            newSrcUrl = ""
+                            newSrcPin = ""
+                            newSrcAuthorName = src.authorName ?? ""
+                            newSrcAuthorEmail = src.authorEmail ?? ""
+                            addSourceOpen = true
+                          }
+                        }
+                      } else if src.kind == "personal_git" {
+                        Text {
+                          text: "${src.pushedCount ?? 0} pushed · ${src.pulledCount ?? src.count ?? 0} pulled · ${(src.authorName ?? '') != '' ? src.authorName + ' · ' : ''}${src.url}"
+                          fontSize: 10
+                          color: cMuted
+                          maxLines: 1
+                          ripple: false
+                          onLongPress: { copyTextTitle = src.name; copyTextValue = src.url; haptic("light") }
+                        }
+                      } else if (src.url ?? "") != "" {
+                        Text {
+                          text: (src.authorName ?? "") != "" ? "${src.authorName} · ${src.url}" : src.url
+                          fontSize: 10
+                          color: cMuted
+                          maxLines: 1
+                          ripple: false
+                          onLongPress: { copyTextTitle = src.name; copyTextValue = src.url; haptic("light") }
+                        }
+                      }
+                    }
+                    Row {
+                      align: center
+                      padding: [8, 4]
+                      radius: 8 * corners
+                      background: alpha(src.enabled ? cGreen : cMuted, 0.16)
+                      onTap: {
+                        actionOut = run("sh -c 'exec \"$HOME/.config/omalauncher/widgets/.my-store/store-ctl\" ext-toggle-source \"$1\"' _ ${sh(src.id)}")
+                      }
+                      Text { text: src.enabled ? "ON" : "OFF"; fontSize: 10; bold: true; color: src.enabled ? cGreen : cMuted }
+                    }
+                    Row {
+                      align: center
+                      padding: [8, 4]
+                      radius: 8 * corners
+                      background: alpha(cAccent, 0.14)
+                      onTap: {
+                        busyAction = src.id
+                        toast = "Syncing ${src.name}…"
+                        actionOut = run("sh -c 'exec \"$HOME/.config/omalauncher/widgets/.my-store/store-ctl\" ext-sync \"$1\"' _ ${sh(src.id)}")
+                      }
+                      Text { text: busyAction == src.id ? "…" : "↻"; fontSize: 12; bold: true; color: cAccent }
+                    }
+                    if !src.builtin {
+                      Row {
+                        align: center
+                        padding: [7, 4]
+                        radius: 8 * corners
+                        background: alpha(cCyan, 0.14)
+                        onTap: {
+                          editSourceId = src.id
+                          newSrcKind = src.kind ?? "github_repo"
+                          newSrcName = src.name ?? ""
+                          newSrcUrl = src.url ?? ""
+                          newSrcPin = src.pin ?? ""
+                          newSrcAuthorName = src.authorName ?? ""
+                          newSrcAuthorEmail = src.authorEmail ?? ""
+                          addSourceOpen = true
+                        }
+                        Text { text: "✎"; fontSize: 11; bold: true; color: cCyan }
+                      }
+                      Row {
+                        align: center
+                        padding: [7, 4]
+                        radius: 8 * corners
+                        background: alpha(cRed, 0.14)
+                        onTap: {
+                          actionOut = run("sh -c 'exec \"$HOME/.config/omalauncher/widgets/.my-store/store-ctl\" ext-remove-source \"$1\"' _ ${sh(src.id)}")
+                        }
+                        Text { text: "✕"; fontSize: 11; bold: true; color: cRed }
+                      }
+                    }
+                  }
+                }
+              }
+            } else if row.kind == "extUpdate" {
+              let u = row.item
+              Row {
+                fill: width
+                align: center
+                gap: 10
+                padding: 12
+                radius: 16 * corners
+                background: cSurf
+                border: 1
+                borderColor: alpha(cYellow, 0.55)
+                onTap: {
+                  busyAction = u.id
+                  actionOut = run("sh -c 'exec \"$HOME/.config/omalauncher/widgets/.my-store/store-ctl\" ext-inspect \"$1\" \"$2\" \"$3\"' _ ${sh(u.inspectKind)} ${sh(u.inspectRef)} ${sh(u.targetFile)}")
+                }
+                ExtThumb { item: u; w: 54; h: 54; tint: cYellow }
+                Column {
+                  weight: 1
+                  gap: 3
+                  Row {
+                    fill: width
+                    align: center
+                    gap: 6
+                    Text { text: u.name ?? u.targetFile; fontSize: 15; bold: true; color: cFg; maxLines: 1; weight: 1 }
+                    if u.editedLocally == true {
+                      Pill { label: "edited locally"; tint: cOrange }
+                    }
+                    Pill { label: "v${u.localVersion} → v${u.remoteVersion != '' ? u.remoteVersion : 'new'}"; tint: cYellow }
+                  }
+                  Text { text: u.description != "" ? u.description : u.slug; style: small; color: cMuted; maxLines: 1 }
+                }
+                Row {
+                  align: center
+                  padding: [12, 7]
+                  radius: 12 * corners
+                  background: cYellow
+                  Text { text: "Update"; fontSize: 12; bold: true; color: cBg }
+                }
+              }
+            } else if row.kind == "extItem" {
+              let ei = row.item
+              let eTint = ei.sourceKind == "pr" ? cMagenta : (ei.sourceKind == "personal" ? cGreen : (ei.sourceKind == "device" ? cPurple : (ei.sourceKind == "folder" ? cOrange : (ei.sourceKind == "custom" ? cBlue : cCyan))))
+              Row {
+                fill: width
+                align: center
+                gap: 10
+                padding: 12
+                radius: 16 * corners
+                background: cSurf
+                border: 1
+                borderColor: alpha(cBorder, 0.7)
+                onTap: {
+                  busyAction = ei.id
+                  toast = "Fetching ${ei.name}…"
+                  actionOut = run("sh -c 'exec \"$HOME/.config/omalauncher/widgets/.my-store/store-ctl\" ext-inspect \"$1\" \"$2\" \"$3\"' _ ${sh(ei.inspectKind)} ${sh(ei.inspectRef)} ${sh(ei.targetFile)}")
+                }
+                ExtThumb { item: ei; w: 58; h: 58; tint: eTint }
+                Column {
+                  weight: 1
+                  gap: 3
+                  Row {
+                    fill: width
+                    align: center
+                    gap: 6
+                    Text { text: ei.name ?? ei.slug; fontSize: 15; bold: true; color: cFg; maxLines: 1; weight: 1 }
+                    if ei.hasUpdate == true {
+                      Pill { label: "update"; tint: cYellow }
+                    } else if ei.installed == true {
+                      Pill { label: "installed"; tint: cGreen }
+                    }
+                    Pill { label: ei.sourceName ?? ei.sourceKind; tint: eTint }
+                  }
+                  Text { text: ei.description != "" ? ei.description : ei.slug; style: small; color: cMuted; maxLines: 2 }
+                  Row {
+                    fill: width
+                    align: center
+                    gap: 6
+                    Pill { label: ei.owlType ?? "widget"; tint: cBlue; bgOpacity: 0.12 }
+                    if (ei.author ?? "") != "" {
+                      Text { text: ei.author; fontSize: 11; color: cMuted; maxLines: 1 }
+                    }
+                    if (ei.version ?? "") != "" {
+                      Text { text: "· ${ei.version}"; fontSize: 11; color: cMuted; maxLines: 1 }
+                    }
+                  }
+                }
+                Row {
+                  align: center
+                  padding: [11, 7]
+                  radius: 12 * corners
+                  background: alpha(cAccent, 0.16)
+                  Text { text: busyAction == ei.id ? "…" : "Inspect"; fontSize: 12; bold: true; color: cAccent }
+                }
+              }
+            } else if row.kind == "extLinux" {
+              let lx = row.item
+              let lTint = lx.pkgKind == "desktop" ? cAccent : (lx.pkgKind == "aur" ? cMagenta : (lx.pkgKind == "mise" ? cCyan : cGreen))
+              Row {
+                fill: width
+                align: center
+                gap: 10
+                padding: 12
+                radius: 16 * corners
+                background: cSurf
+                border: 1
+                borderColor: alpha(cBorder, 0.7)
+                Column {
+                  weight: 1
+                  gap: 3
+                  Row {
+                    fill: width
+                    align: center
+                    gap: 6
+                    Text { text: lx.name; fontSize: 15; bold: true; color: cFg; maxLines: 1; weight: 1 }
+                    Pill { label: lx.sourceName ?? lx.pkgKind; tint: lTint }
+                  }
+                  Text { text: "${lx.version} · ${lx.description}"; style: small; color: cMuted; maxLines: 2 }
+                }
+                if (lx.desktopId ?? "") != "" {
+                  Row {
+                    align: center
+                    padding: [12, 7]
+                    radius: 12 * corners
+                    background: cAccent
+                    onTap: {
+                      actionOut = run("sh -c 'exec \"$HOME/.config/omalauncher/widgets/.my-store/store-ctl\" ext-launch \"$1\"' _ ${sh(lx.desktopId)}")
+                    }
+                    Text { text: "Launch"; fontSize: 12; bold: true; color: cBg }
+                  }
+                }
+              }
+            } else if row.kind == "trashEmpty" {
+              Row {
+                fill: width
+                padding: [14, 12]
+                radius: 14 * corners
+                background: cSurf
+                border: 1
+                borderColor: alpha(cBorder, 0.5)
+                Text { text: row.text; style: small; color: cMuted }
+              }
+            } else if row.kind == "empty" {
+              Column {
+                fill: width
+                align: center
+                gap: 6
+                padding: [20, 36]
+                radius: 16 * corners
+                background: cSurf
+                Text { text: "Nothing matches"; style: title; color: cFg }
+                Text {
+                  text: q != ""
+                    ? "Try a different search word or clear filters."
+                    : "Create or edit any .owl file in ~/.config/omalauncher/widgets/ and it appears here."
+                  style: small
+                  color: cMuted
+                  align: center
+                }
+              }
+            } else if row.kind == "inset" {
+              Spacer { height: screenInset + 18 }
+            }
+          }
+        }
+      }
+    }
+
+    // ===================== DETAIL LISTING VIEW =====================
+    if isDetail {
+      let item = selItem
+      let tint = item.inRemoved
+        ? (item.trashGroup == "mine" ? cAccent : (item.trashGroup == "default" ? cPurple : (item.trashGroup == "bak" ? cCyan : cOrange)))
+        : (item.isBak
+          ? (item.bakGroup == "installed" ? cGreen : (item.bakGroup == "fork" ? cOrange : cCyan))
+          : (item.isCreated ? cAccent : (item.isEdited ? cGreen : (item.isStore ? cCyan : cPurple))))
+      let diffInfo = item.diff ?? {}
+      let updateEntry = item.hasUpdate == true ? first(filter(extUpdates, u => u.targetFile == item.file)) : null
+
+      Column {
+        fill: true
+        scroll: true
+        gap: 12
+        padding: [14, 8, 14, 0]
+        onPull: refresh()
+
+        // Hero Listing Header
+        Column {
+          fill: width
+          gap: 12
+          padding: 14
+          radius: 18 * corners
+          background: cSurf
+          border: 1
+          borderColor: alpha(cBorder, 0.75)
+
+          Row {
+            fill: width
+            align: center
+            gap: 14
+            ItemThumb { item: item; drawerEntry: selDrawer; w: 72; h: 72 }
+            Column {
+              weight: 1
+              gap: 4
+              Text {
+                text: item.name ?? item.file
+                fontSize: 20
+                bold: true
+                color: cFg
+                maxLines: 2
+                ripple: false
+                onLongPress: { copyTextTitle = "Name"; copyTextValue = item.name ?? item.file; haptic("light") }
+              }
+              Text {
+                text: item.file
+                font: mono
+                fontSize: 12
+                color: cMuted
+                maxLines: 1
+                ripple: false
+                onLongPress: { copyTextTitle = "File Name"; copyTextValue = item.file; haptic("light") }
+              }
+              Row {
+                gap: 6
+                wrap: true
+                Pill { label: item.originLabel ?? item.badge; tint: tint }
+                Pill { label: item.owlType; tint: cBlue }
+                if !item.inRemoved && !item.isBak {
+                  Pill {
+                    label: item.compiles ? "Compiles ✓" : "Errors !"
+                    tint: item.compiles ? cGreen : cRed
+                  }
+                  if item.hasBak {
+                    Pill {
+                      label: item.bakUpToDate == true ? ".bak ✓" : ".bak outdated"
+                      tint: item.bakUpToDate == true ? cGreen : cYellow
+                    }
+                  }
+                }
+                if updateEntry != null {
+                  Pill { label: "Update available"; tint: cYellow }
+                }
+              }
+            }
+          }
+
+          // Quick Stats Bar
+          Row {
+            fill: width
+            padding: [4, 6]
+            background: alpha(cBg, 0.55)
+            radius: 12 * corners
+            Column {
+              weight: 1
+              align: center
+              Text { text: item.version != "" ? "v${item.version}" : "—"; fontSize: 14; bold: true; color: cFg }
+              Text { text: "Version"; fontSize: 11; color: cMuted }
+            }
+            Spacer { width: 1; height: 26; background: alpha(cBorder, 0.6) }
+            Column {
+              weight: 1
+              align: center
+              Text { text: "owl ${item.owlLevel ?? 1}"; fontSize: 14; bold: true; color: cFg }
+              Text { text: "API"; fontSize: 11; color: cMuted }
+            }
+            Spacer { width: 1; height: 26; background: alpha(cBorder, 0.6) }
+            Column {
+              weight: 1
+              align: center
+              Text { text: fmtBytes(item.sizeBytes ?? 0); fontSize: 14; bold: true; color: cFg }
+              Text { text: "${item.lines ?? 0} lines"; fontSize: 11; color: cMuted }
+            }
+            Spacer { width: 1; height: 26; background: alpha(cBorder, 0.6) }
+            Column {
+              weight: 1
+              align: center
+              Text { text: fmtAgo(item.mtime, now); fontSize: 14; bold: true; color: cFg }
+              Text { text: "Updated"; fontSize: 11; color: cMuted }
+            }
+          }
+
+          // Primary Store Actions
+          if item.inRemoved == true {
+            Row {
+              fill: width
+              gap: 8
+              Box {
+                weight: 1
+                onTap: {
+                  busyAction = "restore"
+                  actionOut = run("sh -c 'exec \"$HOME/.config/omalauncher/widgets/.my-store/store-ctl\" restore \"$1\"' _ ${sh(item.file)}")
+                }
+                StoreActionBtn { glyph: "↺"; label: "Restore"; tint: cGreen; filled: true }
+              }
+              Box {
+                weight: 1
+                onTap: {
+                  actionOut = run("sh -c 'exec \"$HOME/.config/omalauncher/widgets/.my-store/store-ctl\" edit-removed \"$1\"' _ ${sh(item.file)}")
+                }
+                StoreActionBtn { glyph: "✎"; label: "Inspect Code"; tint: cAccent }
+              }
+            }
+          } else if item.isBak == true {
+            Column {
+              fill: width
+              gap: 8
+              Row {
+                fill: width
+                gap: 8
+                Box {
+                  weight: 1
+                  onTap: {
+                    busyAction = "install-bak"
+                    actionOut = run("sh -c 'exec \"$HOME/.config/omalauncher/widgets/.my-store/store-ctl\" install-bak \"$1\" replace' _ ${sh(item.bakFile)}")
+                  }
+                  StoreActionBtn {
+                    glyph: "⬇"
+                    label: item.exactActiveExists != true ? "Install ${item.targetFile}" : (item.bakGroup == "fork" ? "Restore .bak" : "Reinstall")
+                    tint: item.exactActiveExists != true ? cCyan : (item.bakGroup == "fork" ? cOrange : cGreen)
+                    filled: true
+                  }
+                }
+                Box {
+                  weight: 1
+                  onTap: {
+                    busyAction = "install-bak-fork"
+                    actionOut = run("sh -c 'exec \"$HOME/.config/omalauncher/widgets/.my-store/store-ctl\" install-bak \"$1\" fork' _ ${sh(item.bakFile)}")
+                  }
+                  StoreActionBtn { glyph: "⑂"; label: "Install as Fork"; tint: cCyan }
+                }
+              }
+              Row {
+                fill: width
+                gap: 8
+                Box {
+                  weight: 1
+                  onTap: {
+                    actionOut = run("sh -c 'exec \"$HOME/.config/omalauncher/widgets/.my-store/store-ctl\" edit-bak \"$1\"' _ ${sh(item.bakFile)}")
+                  }
+                  StoreActionBtn { glyph: "✎"; label: "Inspect Code"; tint: cAccent }
+                }
+                if item.activeExists == true {
+                  Box {
+                    weight: 1
+                    onTap: {
+                      let jumpFile = (item.matchedFile ?? "") != "" ? item.matchedFile : item.targetFile
+                      selectedBak = false
+                      selectedRemoved = false
+                      selectedFile = jumpFile
+                    }
+                    StoreActionBtn { glyph: "→"; label: (item.matchedFile ?? "") != "" && item.matchedFile != item.targetFile ? "View Match" : "View Active"; tint: cPurple }
+                  }
+                }
+              }
+              if item.bakGroup == "installed" && !item.protected {
+                Box {
+                  fill: width
+                  onTap: confirmAction = "uninstall-bak"
+                  StoreActionBtn { glyph: "✕"; label: "Uninstall ${(item.matchedFile ?? '') != '' ? item.matchedFile : item.targetFile}"; tint: cRed }
+                }
+              }
+            }
+          } else if item.inRemoved == true {
+            Row {
+              fill: width
+              gap: 8
+              Box {
+                weight: 1
+                onTap: {
+                  busyAction = "restore"
+                  actionOut = run("sh -c 'exec \"$HOME/.config/omalauncher/widgets/.my-store/store-ctl\" restore \"$1\"' _ ${sh(item.file)}")
+                }
+                StoreActionBtn { glyph: "↺"; label: "Restore"; tint: cGreen; filled: true }
+              }
+              Box {
+                weight: 1
+                onTap: {
+                  actionOut = run("sh -c 'exec \"$HOME/.config/omalauncher/widgets/.my-store/store-ctl\" edit-removed \"$1\"' _ ${sh(item.file)}")
+                }
+                StoreActionBtn { glyph: "✎"; label: "Inspect Code"; tint: cAccent }
+              }
+            }
+          } else {
+            Column {
+              fill: width
+              gap: 8
+              Row {
+                fill: width
+                gap: 8
+                if item.owlType == "app" && item.file != "my-store.owl" {
+                  Box {
+                    weight: 1
+                    onTap: open(selDrawer != null ? selDrawer.key : item.drawerKey)
+                    StoreActionBtn { glyph: "▶"; label: "Open App"; tint: cAccent; filled: true }
+                  }
+                  Box {
+                    weight: 1
+                    onTap: {
+                      actionOut = run("sh -c 'exec \"$HOME/.config/omalauncher/widgets/.my-store/store-ctl\" edit \"$1\"' _ ${sh(item.file)}")
+                    }
+                    StoreActionBtn { glyph: "✎"; label: "Edit Code"; tint: cCyan }
+                  }
+                } else if item.owlType == "widget" && !item.onHome {
+                  Box {
+                    weight: 1
+                    onTap: {
+                      busyAction = "pin-widget"
+                      actionOut = run("sh -c 'exec \"$HOME/.config/omalauncher/widgets/.my-store/store-ctl\" pin-widget \"$1\"' _ ${sh(item.file)}")
+                    }
+                    StoreActionBtn { glyph: "+"; label: "Add to Home"; tint: cAccent; filled: true }
+                  }
+                  Box {
+                    weight: 1
+                    onTap: {
+                      actionOut = run("sh -c 'exec \"$HOME/.config/omalauncher/widgets/.my-store/store-ctl\" edit \"$1\"' _ ${sh(item.file)}")
+                    }
+                    StoreActionBtn { glyph: "✎"; label: "Edit Code"; tint: cCyan }
+                  }
+                } else {
+                  Box {
+                    weight: 1
+                    onTap: {
+                      actionOut = run("sh -c 'exec \"$HOME/.config/omalauncher/widgets/.my-store/store-ctl\" edit \"$1\"' _ ${sh(item.file)}")
+                    }
+                    StoreActionBtn { glyph: "✎"; label: "Edit Code"; tint: cAccent; filled: true }
+                  }
+                }
+              }
+
+              Row {
+                fill: width
+                gap: 8
+                if selCanPinApp {
+                  Box {
+                    weight: 1
+                    onTap: { appAction("pin", selDrawer.key); toast = "Added to home" }
+                    StoreActionBtn { glyph: "⊞"; label: "Pin Home"; tint: cAccent }
+                  }
+                }
+                if selCanShareApp {
+                  Box {
+                    weight: 1
+                    onTap: appAction("share", selDrawer.key)
+                    StoreActionBtn { glyph: "↗"; label: "Share"; tint: cMagenta }
+                  }
+                } else {
+                  Box {
+                    weight: 1
+                    onTap: {
+                      actionOut = run("sh -c 'exec \"$HOME/.config/omalauncher/widgets/.my-store/store-ctl\" share-link \"$1\"' _ ${sh(item.file)}")
+                    }
+                    StoreActionBtn { glyph: "↗"; label: "Copy Link"; tint: cMagenta }
+                  }
+                }
+                if selCanVoiceApp {
+                  Box {
+                    weight: 1
+                    onTap: appAction("voice", selDrawer.key)
+                    StoreActionBtn { glyph: "🎙"; label: "Voice"; tint: cYellow }
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        // Update Available Banner
+        if updateEntry != null {
+          Row {
+            fill: width
+            align: center
+            gap: 10
+            padding: 14
+            radius: 16 * corners
+            background: alpha(cYellow, 0.12)
+            border: 1
+            borderColor: alpha(cYellow, 0.5)
+            onTap: {
+              busyAction = "inspect"
+              actionOut = run("sh -c 'exec \"$HOME/.config/omalauncher/widgets/.my-store/store-ctl\" ext-inspect \"$1\" \"$2\" \"$3\"' _ ${sh(updateEntry.inspectKind)} ${sh(updateEntry.inspectRef)} ${sh(updateEntry.targetFile)}")
+            }
+            Column {
+              weight: 1
+              gap: 2
+              Text { text: "Store Update Available"; fontSize: 14; bold: true; color: cYellow }
+              Text {
+                text: updateEntry.editedLocally == true
+                  ? "Local edits detected — review before updating (.bak will be saved)."
+                  : "Version ${updateEntry.remoteVersion != '' ? updateEntry.remoteVersion : 'newer'} available upstream."
+                style: small
+                color: cFg
+              }
+            }
+            Row {
+              align: center
+              padding: [12, 8]
+              radius: 12 * corners
+              background: cYellow
+              Text { text: "Review"; fontSize: 12; bold: true; color: cBg }
+            }
+          }
+        }
+
+        // Errors & Warnings Card
+        if len(item.errors ?? []) > 0 || len(item.warnings ?? []) > 0 {
+          Column {
+            fill: width
+            gap: 6
+            padding: 14
+            radius: 16 * corners
+            background: alpha(len(item.errors ?? []) > 0 ? cRed : cYellow, 0.1)
+            border: 1
+            borderColor: alpha(len(item.errors ?? []) > 0 ? cRed : cYellow, 0.45)
+            Text {
+              text: len(item.errors ?? []) > 0 ? "Errors & Diagnostics" : "Runtime Notes"
+              fontSize: 14
+              bold: true
+              color: len(item.errors ?? []) > 0 ? cRed : cYellow
+            }
+            for e in item.errors ?? [] {
+              Text {
+                text: e
+                font: mono
+                fontSize: 11
+                color: cRed
+                ripple: false
+                onLongPress: { copyTextTitle = "Error"; copyTextValue = join(item.errors ?? [], "\n"); haptic("light") }
+              }
+            }
+            for w in item.warnings ?? [] {
+              Text {
+                text: w
+                font: mono
+                fontSize: 11
+                color: cYellow
+                ripple: false
+                onLongPress: { copyTextTitle = "Warning"; copyTextValue = join(item.warnings ?? [], "\n"); haptic("light") }
+              }
+            }
+          }
+        }
+
+        // Previews for Store & Default items
+        if (item.isStore || item.isDefault) && !item.inRemoved {
+          let staticPreviews = item.previews ?? []
+          Column {
+            fill: width
+            gap: 8
+            padding: 14
+            radius: 16 * corners
+            background: cSurf
+            border: 1
+            borderColor: alpha(cBorder, 0.7)
+            Text { text: "Preview"; fontSize: 15; bold: true; color: cFg }
+            if len(staticPreviews) > 0 {
+              Row {
+                fill: width
+                scroll: true
+                gap: 10
+                for pv in staticPreviews {
+                  Column {
+                    gap: 4
+                    onTap: viewImage = pv.src
+                    Box {
+                      width: pv.kind == "tile" ? 170 : 140
+                      height: pv.kind == "tile" ? 170 : 230
+                      clip: true
+                      radius: 12 * corners
+                      background: cBg
+                      border: 1
+                      borderColor: alpha(cBorder, 0.6)
+                      Image {
+                        src: pv.src
+                        width: pv.kind == "tile" ? 170 : 140
+                        height: pv.kind == "tile" ? 170 : 230
+                        fit: pv.kind == "tile" ? "contain" : "cover"
+                        label: pv.label
+                      }
+                    }
+                    Text { text: pv.label; fontSize: 11; color: cMuted }
+                  }
+                }
+              }
+            } else {
+              Text {
+                text: "No preview image available for this ${item.owlType}."
+                style: small
+                color: cMuted
+              }
+            }
+          }
+        }
+
+        // Upload Preview Images for Created & Edited items
+        if item.isMine && !item.inRemoved {
+          let customImgs = uploadedPreviews[item.file] ?? []
+          let fileImgs = item.filePreviews ?? []
+          let totalCustomImgs = len(customImgs) + len(fileImgs)
+          Column {
+            fill: width
+            gap: 10
+            padding: 14
+            radius: 16 * corners
+            background: cSurf
+            border: 1
+            borderColor: alpha(cBorder, 0.7)
+            Row {
+              fill: width
+              align: center
+              gap: 6
+              Text { text: "Preview Images (${totalCustomImgs})"; fontSize: 15; bold: true; color: cFg; weight: 1 }
+              Row {
+                align: center
+                gap: 4
+                padding: [9, 6]
+                radius: 12 * corners
+                background: alpha(cAccent, 0.16)
+                onTap: {
+                  uploadTarget = item.file
+                  pickedPhotos = pickImages()
+                }
+                Text { text: "+"; fontSize: 13; bold: true; color: cAccent }
+                Text { text: "Photos"; fontSize: 12; bold: true; color: cAccent }
+              }
+              Row {
+                align: center
+                gap: 4
+                padding: [9, 6]
+                radius: 12 * corners
+                background: alpha(cCyan, 0.16)
+                onTap: {
+                  busyAction = "pick-previews"
+                  toast = "Opening file picker…"
+                  actionOut = run("sh -c 'exec \"$HOME/.config/omalauncher/widgets/.my-store/store-ctl\" pick-previews \"$1\"' _ ${sh(item.file)}")
+                }
+                Text { text: busyAction == "pick-previews" ? "…" : "Import from files"; fontSize: 12; bold: true; color: cCyan }
+              }
+            }
+            if totalCustomImgs > 0 {
+              Row {
+                fill: width
+                scroll: true
+                gap: 10
+                for imgSrc, idx in customImgs {
+                  Column {
+                    gap: 6
+                    width: 146
+                    Box {
+                      width: 146
+                      height: 196
+                      clip: true
+                      radius: 12 * corners
+                      background: cBg
+                      border: 1
+                      borderColor: alpha(cBorder, 0.6)
+                      onTap: viewImage = imgSrc
+                      Image {
+                        src: imgSrc
+                        width: 146
+                        height: 196
+                        fit: cover
+                        label: "Uploaded preview ${idx + 1}"
+                      }
+                    }
+                    Row {
+                      fill: width
+                      justify: center
+                      align: center
+                      padding: [8, 5]
+                      radius: 10 * corners
+                      background: alpha(cRed, 0.12)
+                      onTap: {
+                        let prevSnapshot = customImgs
+                        let updated = remove(customImgs, idx)
+                        uploadedPreviews = len(updated) > 0
+                          ? set(uploadedPreviews, item.file, updated)
+                          : remove(uploadedPreviews, item.file)
+                        toast = ""
+                        undoData = { label: "Removed preview image", kind: "preview", file: item.file, prevList: prevSnapshot }
+                      }
+                      Text { text: "Remove"; fontSize: 11; bold: true; color: cRed }
+                    }
+                  }
+                }
+                for fImg in fileImgs key fImg.name {
+                  Column {
+                    gap: 6
+                    width: 146
+                    Box {
+                      width: 146
+                      height: 196
+                      clip: true
+                      radius: 12 * corners
+                      background: cBg
+                      border: 1
+                      borderColor: alpha(cBorder, 0.6)
+                      onTap: viewImage = fImg.src
+                      Image {
+                        src: fImg.src
+                        width: 146
+                        height: 196
+                        fit: cover
+                        label: fImg.name
+                      }
+                    }
+                    Row {
+                      fill: width
+                      justify: center
+                      align: center
+                      padding: [8, 5]
+                      radius: 10 * corners
+                      background: alpha(cRed, 0.12)
+                      onTap: {
+                        actionOut = run("sh -c 'exec \"$HOME/.config/omalauncher/widgets/.my-store/store-ctl\" remove-file-preview \"$1\" \"$2\"' _ ${sh(item.file)} ${sh(fImg.name)}")
+                      }
+                      Text { text: "Remove"; fontSize: 11; bold: true; color: cRed }
+                    }
+                  }
+                }
+              }
+            } else {
+              Column {
+                fill: width
+                align: center
+                gap: 10
+                padding: [12, 14]
+                radius: 12 * corners
+                background: alpha(cBg, 0.5)
+                border: 1
+                borderColor: alpha(cBorder, 0.5)
+                Text {
+                  text: "Upload screenshots, artwork, or GIFs. In Files, long-press to select multiple images at once."
+                  style: small
+                  color: cMuted
+                  align: center
+                }
+                Row {
+                  fill: width
+                  gap: 8
+                  Row {
+                    weight: 1
+                    justify: center
+                    align: center
+                    gap: 5
+                    padding: [12, 8]
+                    radius: 12 * corners
+                    background: cAccent
+                    onTap: {
+                      uploadTarget = item.file
+                      pickedPhotos = pickImages()
+                    }
+                    Text { text: "+ Photo Picker"; fontSize: 12; bold: true; color: cBg }
+                  }
+                  Row {
+                    weight: 1
+                    justify: center
+                    align: center
+                    gap: 5
+                    padding: [12, 8]
+                    radius: 12 * corners
+                    background: cCyan
+                    onTap: {
+                      busyAction = "pick-previews"
+                      toast = "Opening file picker…"
+                      actionOut = run("sh -c 'exec \"$HOME/.config/omalauncher/widgets/.my-store/store-ctl\" pick-previews \"$1\"' _ ${sh(item.file)}")
+                    }
+                    Text { text: busyAction == "pick-previews" ? "Picking…" : "Import from files"; fontSize: 12; bold: true; color: cBg }
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        // About Card
+        Column {
+          fill: width
+          gap: 6
+          padding: 14
+          radius: 16 * corners
+          background: cSurf
+          border: 1
+          borderColor: alpha(cBorder, 0.7)
+          Text { text: "About"; fontSize: 15; bold: true; color: cFg }
+          Text {
+            text: item.description != "" ? item.description : "No meta description written yet in ${item.file}."
+            fontSize: 14
+            color: item.description != "" ? cFg : cMuted
+            ripple: false
+            onLongPress: {
+              copyTextTitle = "About ${item.name ?? item.file}"
+              copyTextValue = item.description != "" ? item.description : item.file
+              haptic("light")
+            }
+          }
+          Spacer { height: 2 }
+          Row {
+            fill: width
+            gap: 6
+            wrap: true
+            Pill { label: item.where ?? "Unknown"; tint: item.onHome ? cGreen : cMuted }
+            if item.category != "" { Pill { label: item.category; tint: cCyan } }
+            if item.license != "" { Pill { label: item.license; tint: cMuted } }
+            if item.declaredSize != "" { Pill { label: "default ${item.declaredSize}"; tint: cMuted } }
+          }
+        }
+
+        // Ask AI to Modify
+        if !item.inRemoved && !item.isBak {
+          Column {
+            fill: width
+            gap: 8
+            padding: 14
+            radius: 16 * corners
+            background: cSurf
+            border: 1
+            borderColor: alpha(cBorder, 0.7)
+            Text { text: "Edit with AI Agent"; fontSize: 15; bold: true; color: cFg }
+            Row {
+              fill: width
+              align: center
+              gap: 8
+              padding: [10, 4]
+              radius: 12 * corners
+              background: cBg
+              border: 1
+              borderColor: alpha(cBorder, 0.7)
+              Input {
+                color: cFg
+                text: aiPrompt
+                placeholder: "Describe a change to ${item.file}…"
+                underline: false
+                weight: 1
+                onChange: aiPrompt = value
+                onSubmit: {
+                  if trim(value) != "" {
+                    let msg = "Edit ~/.config/omalauncher/widgets/${item.file}: ${trim(value)}"
+                    aiPrompt = ""
+                    ask(msg)
+                  }
+                }
+              }
+              Row {
+                align: center
+                padding: [12, 7]
+                radius: 10 * corners
+                background: trim(aiPrompt) != "" ? cAccent : alpha(cMuted, 0.2)
+                onTap: {
+                  if trim(aiPrompt) != "" {
+                    let msg = "Edit ~/.config/omalauncher/widgets/${item.file}: ${trim(aiPrompt)}"
+                    aiPrompt = ""
+                    ask(msg)
+                  } else {
+                    ask("Review and help me improve ~/.config/omalauncher/widgets/${item.file}")
+                  }
+                }
+                Text {
+                  text: trim(aiPrompt) != "" ? "Ask" : "Open AI"
+                  fontSize: 12
+                  bold: true
+                  color: trim(aiPrompt) != "" ? cBg : cFg
+                }
+              }
+            }
+          }
+        }
+
+        // Diff Summary for Edited Stock / Market Files
+        if diffInfo.hasDiff == true {
+          Column {
+            fill: width
+            gap: 8
+            padding: 14
+            radius: 16 * corners
+            background: cSurf
+            border: 1
+            borderColor: alpha(cBorder, 0.7)
+            Row {
+              fill: width
+              align: center
+              gap: 8
+              Text { text: "Your Edits (${diffInfo.refLabel})"; fontSize: 15; bold: true; color: cFg; weight: 1 }
+              Pill { label: "+${diffInfo.added ?? 0}"; tint: cGreen }
+              Pill { label: "-${diffInfo.removed ?? 0}"; tint: cRed }
+            }
+            Column {
+              fill: width
+              gap: 2
+              padding: 10
+              radius: 10 * corners
+              background: cBg
+              ripple: false
+              onLongPress: {
+                copyTextTitle = "Diff (${diffInfo.refLabel})"
+                copyTextValue = join(diffInfo.lines ?? [], "\n")
+                haptic("light")
+              }
+              for dl in diffInfo.lines ?? [] {
+                Text {
+                  text: dl
+                  font: mono
+                  fontSize: 11
+                  maxLines: 1
+                  color: startsWith(dl, "+") ? cGreen : (startsWith(dl, "-") ? cRed : (startsWith(dl, "@@") ? cCyan : cMuted))
+                }
+              }
+            }
+          }
+        }
+
+        // Technical Info & Capabilities
+        Column {
+          fill: width
+          gap: 0
+          radius: 16 * corners
+          background: cSurf
+          border: 1
+          borderColor: alpha(cBorder, 0.7)
+          Text { text: "Specs & Sources"; fontSize: 15; bold: true; color: cFg; padding: [14, 14, 14, 6] }
+          Spacer { height: 1; fill: width; background: alpha(cBorder, 0.5) }
+          SpecRow { label: "Location"; value: item.where }
+          Spacer { height: 1; fill: width; background: alpha(cBorder, 0.4) }
+          SpecRow { label: "Sources"; value: len(item.sources ?? []) > 0 ? join(item.sources, ", ") : "static / UI only"; mono: true }
+          Spacer { height: 1; fill: width; background: alpha(cBorder, 0.4) }
+          SpecRow { label: "Requires"; value: len(item.requires ?? []) > 0 ? join(item.requires, ", ") : "none"; mono: true }
+          Spacer { height: 1; fill: width; background: alpha(cBorder, 0.4) }
+          SpecRow { label: "State flags"; value: "${item.hasPersist ? 'persist ' : ''}${item.hasSecret ? 'secret' : ''}" != "" ? "${item.hasPersist ? 'persist ' : ''}${item.hasSecret ? 'secret' : ''}" : "ephemeral" }
+          Spacer { height: 1; fill: width; background: alpha(cBorder, 0.4) }
+          SpecRow { label: "Modified"; value: fmtTime(item.mtime, "yyyy-MM-dd HH:mm") }
+          if item.marketSlug != "" {
+            Spacer { height: 1; fill: width; background: alpha(cBorder, 0.4) }
+            SpecRow { label: "Store base"; value: "${item.marketSlug} (v${item.marketVersion})" }
+          }
+        }
+
+        // Publish & Export to External Sources (Created & Edited items)
+        if item.isMine && !item.inRemoved {
+          let personalGits = filter(extSources, s => s.kind == "personal_git" && s.enabled && (s.url ?? "") != "")
+          let matchedGit = first(filter(personalGits, s => s.id == selectedGitId))
+          let activeGit = matchedGit != null ? matchedGit : first(personalGits)
+          let pushCustomImgs = uploadedPreviews[item.file] ?? []
+          let pushPrevCount = len(pushCustomImgs) + len(item.filePreviews ?? [])
+          let wantPushPrev = pushWithPreviews && pushPrevCount > 0
+          let pushBackendCount = len(item.backendFiles ?? [])
+          let wantPushBackends = pushWithBackends && pushBackendCount > 0
+          let pushBackendNames = join(item.backendNames ?? [], ", ")
+          let pushExtrasLabel = wantPushPrev && wantPushBackends
+            ? "Push + All"
+            : (wantPushBackends ? "Push + Backends" : (wantPushPrev ? "Push + Previews" : "Push to ${activeGit != null ? activeGit.name : ''}"))
+          let readmeExtrasLabel = wantPushPrev && wantPushBackends
+            ? "Push + Previews + Backends to README.md"
+            : (wantPushBackends ? "Push + Backends to README.md" : (pushPrevCount > 0 ? "Push + Previews to README.md" : "Push to Git + README.md"))
+          Column {
+            fill: width
+            gap: 8
+            padding: 14
+            radius: 16 * corners
+            background: cSurf
+            border: 1
+            borderColor: alpha(cBorder, 0.7)
+            Text { text: "Publish & Export"; fontSize: 15; bold: true; color: cFg }
+            if len(personalGits) > 0 {
+              Row {
+                fill: width
+                scroll: true
+                gap: 6
+                for pg in personalGits key pg.id {
+                  let isSel = activeGit != null && pg.id == activeGit.id
+                  Row {
+                    align: center
+                    gap: 4
+                    padding: [10, 5]
+                    radius: 10 * corners
+                    background: isSel ? alpha(cGreen, 0.22) : alpha(cBg, 0.7)
+                    border: 1
+                    borderColor: isSel ? cGreen : alpha(cBorder, 0.5)
+                    onTap: selectedGitId = pg.id
+                    Text { text: pg.name; fontSize: 11; bold: isSel; color: isSel ? cGreen : cFg; maxLines: 1 }
+                  }
+                }
+                Row {
+                  align: center
+                  padding: [9, 5]
+                  radius: 10 * corners
+                  background: alpha(cAccent, 0.14)
+                  onTap: {
+                    editSourceId = ""
+                    newSrcKind = "personal_git"
+                    newSrcName = ""
+                    newSrcUrl = ""
+                    newSrcPin = ""
+                    newSrcAuthorName = ""
+                    newSrcAuthorEmail = ""
+                    addSourceOpen = true
+                  }
+                  Text { text: "+ Repo"; fontSize: 11; bold: true; color: cAccent }
+                }
+              }
+              if activeGit != null {
+                Text {
+                  text: (activeGit.authorName ?? "") != "" ? "${activeGit.authorName} · ${activeGit.url}" : activeGit.url
+                  fontSize: 10
+                  color: cMuted
+                  maxLines: 1
+                }
+              }
+              Row {
+                fill: width
+                align: center
+                gap: 8
+                padding: [10, 8]
+                radius: 12 * corners
+                background: pushWithPreviews ? alpha(cGreen, 0.12) : alpha(cBg, 0.65)
+                border: 1
+                borderColor: pushWithPreviews ? alpha(cGreen, 0.45) : alpha(cBorder, 0.5)
+                onTap: pushWithPreviews = !pushWithPreviews
+                Text {
+                  text: pushWithPreviews ? "☑" : "☐"
+                  fontSize: 15
+                  bold: true
+                  color: pushWithPreviews ? cGreen : cMuted
+                }
+                Column {
+                  weight: 1
+                  gap: 1
+                  Text {
+                    text: "Include preview images (${pushPrevCount})"
+                    fontSize: 12
+                    bold: true
+                    color: cFg
+                  }
+                  Text {
+                    text: pushPrevCount > 0
+                      ? (pushWithPreviews ? "Copies previews into ${item.owlType}s/previews/" : "Only pushes ${item.file}")
+                      : "Add previews above to include them in Git"
+                    fontSize: 10
+                    color: cMuted
+                    maxLines: 1
+                  }
+                }
+                Pill {
+                  label: pushWithPreviews ? "ON" : "OFF"
+                  tint: pushWithPreviews ? cGreen : cMuted
+                }
+              }
+              if pushBackendCount > 0 {
+                Row {
+                  fill: width
+                  align: center
+                  gap: 8
+                  padding: [10, 8]
+                  radius: 12 * corners
+                  background: pushWithBackends ? alpha(cGreen, 0.12) : alpha(cBg, 0.65)
+                  border: 1
+                  borderColor: pushWithBackends ? alpha(cGreen, 0.45) : alpha(cBorder, 0.5)
+                  onTap: pushWithBackends = !pushWithBackends
+                  Text {
+                    text: pushWithBackends ? "☑" : "☐"
+                    fontSize: 15
+                    bold: true
+                    color: pushWithBackends ? cGreen : cMuted
+                  }
+                  Column {
+                    weight: 1
+                    gap: 1
+                    Text {
+                      text: "Include backend files (${pushBackendCount})"
+                      fontSize: 12
+                      bold: true
+                      color: cFg
+                    }
+                    Text {
+                      text: pushWithBackends
+                        ? "${pushBackendNames} → ${item.owlType}s/backends/"
+                        : "Only pushes ${item.file}"
+                      fontSize: 10
+                      color: cMuted
+                      maxLines: 2
+                    }
+                  }
+                  Pill {
+                    label: pushWithBackends ? "ON" : "OFF"
+                    tint: pushWithBackends ? cGreen : cMuted
+                  }
+                }
+              }
+            }
+            Row {
+              fill: width
+              gap: 8
+              Box {
+                weight: 1
+                onTap: {
+                  if activeGit != null {
+                    let prevArg = wantPushPrev ? "1" : "0"
+                    let backArg = wantPushBackends ? "1" : "0"
+                    let extraPaths = wantPushPrev ? join(pushCustomImgs, "\n") : ""
+                    let extraToast = (wantPushPrev ? " + previews" : "") + (wantPushBackends ? " + backends" : "")
+                    busyAction = "publish-git"
+                    toast = "Pushing ${item.file}${extraToast} to ${activeGit.name}…"
+                    actionOut = run("sh -c 'exec \"$HOME/.config/omalauncher/widgets/.my-store/store-ctl\" ext-publish \"$1\" \"git:$2\" \"$3\" \"$4\" \"0\" \"$5\"' _ ${sh(item.file)} ${sh(activeGit.id)} ${sh(prevArg)} ${sh(extraPaths)} ${sh(backArg)}")
+                  } else {
+                    editSourceId = ""
+                    newSrcKind = "personal_git"
+                    newSrcName = "Personal Git Repo"
+                    newSrcUrl = ""
+                    newSrcPin = ""
+                    newSrcAuthorName = ""
+                    newSrcAuthorEmail = ""
+                    addSourceOpen = true
+                  }
+                }
+                StoreActionBtn {
+                  glyph: "↑"
+                  label: activeGit != null ? pushExtrasLabel : "Add Git Repo"
+                  tint: cGreen
+                }
+              }
+              Box {
+                weight: 1
+                onTap: {
+                  actionOut = run("sh -c 'exec \"$HOME/.config/omalauncher/widgets/.my-store/store-ctl\" ext-publish \"$1\" downloads' _ ${sh(item.file)}")
+                }
+                StoreActionBtn { glyph: "⬇"; label: "To Downloads"; tint: cCyan }
+              }
+            }
+            if activeGit != null {
+              Box {
+                fill: width
+                onTap: {
+                  let backArg = wantPushBackends ? "1" : "0"
+                  let extraPaths = join(pushCustomImgs, "\n")
+                  let extraToast = (pushPrevCount > 0 ? " + previews" : "") + (wantPushBackends ? " + backends" : "")
+                  busyAction = "publish-git-readme"
+                  toast = "Pushing ${item.file}${extraToast} to ${activeGit.name} README…"
+                  actionOut = run("sh -c 'exec \"$HOME/.config/omalauncher/widgets/.my-store/store-ctl\" ext-publish \"$1\" \"git:$2\" 1 \"$3\" 1 \"$4\"' _ ${sh(item.file)} ${sh(activeGit.id)} ${sh(extraPaths)} ${sh(backArg)}")
+                }
+                StoreActionBtn {
+                  glyph: "📖"
+                  label: readmeExtrasLabel
+                  tint: cAccent
+                }
+              }
+            }
+            if len(extDevices) > 0 {
+              Row {
+                fill: width
+                scroll: true
+                gap: 8
+                for dev in extDevices {
+                  Row {
+                    align: center
+                    gap: 5
+                    padding: [10, 7]
+                    radius: 12 * corners
+                    background: alpha(cPurple, 0.14)
+                    border: 1
+                    borderColor: alpha(cPurple, 0.4)
+                    onTap: {
+                      actionOut = run("sh -c 'exec \"$HOME/.config/omalauncher/widgets/.my-store/store-ctl\" ext-publish \"$1\" \"$2\"' _ ${sh(item.file)} ${sh('device:' + dev.id)}")
+                    }
+                    Text { text: "Push → ${dev.name}"; fontSize: 12; bold: true; color: cPurple }
+                  }
+                }
+              }
+            }
+            if len(extFolders) > 0 {
+              Row {
+                fill: width
+                scroll: true
+                gap: 8
+                for fld in extFolders {
+                  Row {
+                    align: center
+                    gap: 5
+                    padding: [10, 7]
+                    radius: 12 * corners
+                    background: alpha(cOrange, 0.14)
+                    border: 1
+                    borderColor: alpha(cOrange, 0.4)
+                    onTap: {
+                      actionOut = run("sh -c 'exec \"$HOME/.config/omalauncher/widgets/.my-store/store-ctl\" ext-publish \"$1\" \"$2\"' _ ${sh(item.file)} ${sh('folder:' + fld)}")
+                    }
+                    Text { text: "Put → ${fld}"; fontSize: 12; bold: true; color: cOrange }
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        // Manage / Backup / Remove
+        if !item.inRemoved && !item.isBak {
+          let bakUpToDate = item.hasBak && item.bakUpToDate == true
+          Column {
+            fill: width
+            gap: 8
+            padding: 14
+            radius: 16 * corners
+            background: cSurf
+            border: 1
+            borderColor: alpha(cBorder, 0.7)
+            Row {
+              fill: width
+              align: center
+              gap: 8
+              Text { text: "Manage File"; fontSize: 15; bold: true; color: cFg; weight: 1 }
+              if !item.hasBak {
+                Pill { label: "No .bak"; tint: cMuted }
+              } else if bakUpToDate {
+                Pill { label: ".bak up to date ✓"; tint: cGreen }
+              } else {
+                Pill { label: ".bak outdated !"; tint: cYellow }
+              }
+            }
+            if item.hasBak {
+              Text {
+                text: bakUpToDate
+                  ? "Backup ${item.file}.bak matches current file (saved ${fmtAgo(item.bakMtime ?? 0, now)})."
+                  : "File modified since ${item.file}.bak was saved (${fmtAgo(item.bakMtime ?? 0, now)})."
+                fontSize: 11
+                color: bakUpToDate ? cMuted : cYellow
+              }
+            }
+            Row {
+              fill: width
+              gap: 8
+              Box {
+                weight: 1
+                onTap: {
+                  actionOut = run("sh -c 'exec \"$HOME/.config/omalauncher/widgets/.my-store/store-ctl\" backup \"$1\"' _ ${sh(item.file)}")
+                }
+                StoreActionBtn {
+                  glyph: bakUpToDate ? "✓" : "⧉"
+                  label: !item.hasBak ? "Save .bak" : (bakUpToDate ? ".bak Up to Date" : "Update .bak")
+                  tint: !item.hasBak ? cBlue : (bakUpToDate ? cGreen : cYellow)
+                  filled: item.hasBak && !bakUpToDate
+                }
+              }
+              Box {
+                weight: 1
+                onTap: {
+                  renameTitle = item.name ?? ""
+                  renameFile = item.file ?? ""
+                  renameOpen = true
+                }
+                StoreActionBtn { glyph: "✎"; label: "Rename"; tint: cCyan }
+              }
+            }
+            if !item.protected {
+              Box {
+                fill: width
+                onTap: confirmAction = "remove"
+                StoreActionBtn { glyph: "✕"; label: "Move to Trash"; tint: cRed }
+              }
+            }
+            if item.protected {
+              Text {
+                text: "Protected launcher UI file — cannot be moved to Trash from here."
+                fontSize: 11
+                color: cMuted
+              }
+            }
+          }
+        } else if item.isBak == true && !item.inRemoved {
+          Column {
+            fill: width
+            gap: 8
+            padding: 14
+            radius: 16 * corners
+            background: cSurf
+            border: 1
+            borderColor: alpha(cBorder, 0.7)
+            Text { text: "Manage Backup"; fontSize: 15; bold: true; color: cFg }
+            Row {
+              fill: width
+              gap: 8
+              Box {
+                weight: 1
+                onTap: {
+                  renameTitle = item.name ?? ""
+                  renameFile = item.bakFile ?? item.file ?? ""
+                  renameOpen = true
+                }
+                StoreActionBtn { glyph: "✎"; label: "Rename .bak"; tint: cCyan }
+              }
+              Box {
+                weight: 1
+                onTap: {
+                  actionOut = run("sh -c 'exec \"$HOME/.config/omalauncher/widgets/.my-store/store-ctl\" edit-bak \"$1\"' _ ${sh(item.bakFile)}")
+                }
+                StoreActionBtn { glyph: "⌘"; label: "Edit .bak"; tint: cBlue }
+              }
+            }
+            if item.bakGroup == "installed" && !item.protected {
+              Box {
+                fill: width
+                onTap: confirmAction = "uninstall-bak"
+                StoreActionBtn { glyph: "✕"; label: "Uninstall App"; tint: cOrange }
+              }
+            }
+            Row {
+              fill: width
+              gap: 8
+              Box {
+                weight: 1
+                onTap: confirmAction = "trash-bak"
+                StoreActionBtn { glyph: "✕"; label: "Move to Trash"; tint: cOrange }
+              }
+              Box {
+                weight: 1
+                onTap: confirmAction = "remove-bak"
+                StoreActionBtn { glyph: "🗑"; label: "Delete .bak"; tint: cRed }
+              }
+            }
+            if item.bakGroup == "installed" && item.protected {
+              Text {
+                text: "Protected launcher UI file — cannot be uninstalled from here."
+                fontSize: 11
+                color: cMuted
+              }
+            }
+          }
+        } else if item.isBak == true && item.inRemoved {
+          Column {
+            fill: width
+            gap: 8
+            padding: 14
+            radius: 16 * corners
+            background: cSurf
+            border: 1
+            borderColor: alpha(cBorder, 0.7)
+            Text { text: "Manage Backup"; fontSize: 15; bold: true; color: cFg }
+            Box {
+              fill: width
+              onTap: confirmAction = "delete-removed-bak"
+              StoreActionBtn { glyph: "🗑"; label: "Delete Forever"; tint: cRed }
+            }
+          }
+        }
+
+        Spacer { height: screenInset + 20 }
+      }
+    }
+
+    // ===================== RENAME MODAL =====================
+    if renameOpen && selItem != null {
+      Box {
+        fill: true
+        align: center
+        padding: 20
+        background: alpha(black, 0.72)
+        onTap: renameOpen = false
+        Column {
+          fill: width
+          gap: 10
+          padding: 16
+          radius: 18 * corners
+          background: cSurf
+          border: 1
+          borderColor: cBorder
+          onTap: {}
+          Text { text: selItem.isBak == true ? "Rename .bak Backup" : "Rename ${selItem.owlType}"; fontSize: 17; bold: true; color: cFg }
+          Text { text: "Display Name"; fontSize: 11; color: cMuted }
+          Input {
+            color: cFg
+            text: renameTitle
+            placeholder: "e.g. My Custom App"
+            onChange: renameTitle = value
+          }
+          Text { text: selItem.isBak == true ? "Backup File Name (.owl.bak)" : "File Name (.owl)"; fontSize: 11; color: cMuted }
+          if selItem.protected && selItem.isBak != true {
+            Text {
+              text: "${selItem.file} filename is protected by the launcher; only its display name can be changed."
+              fontSize: 11
+              color: cMuted
+            }
+          } else {
+            Input {
+              color: cFg
+              text: renameFile
+              placeholder: selItem.isBak == true ? "e.g. my-custom-app.owl.bak" : "e.g. my-custom-app.owl"
+              onChange: renameFile = value
+            }
+          }
+          Row {
+            fill: width
+            gap: 10
+            Row {
+              weight: 1
+              justify: center
+              align: center
+              padding: [12, 10]
+              radius: 12 * corners
+              background: cBg
+              onTap: renameOpen = false
+              Text { text: "Cancel"; fontSize: 14; color: cFg }
+            }
+            Row {
+              weight: 1
+              justify: center
+              align: center
+              padding: [12, 10]
+              radius: 12 * corners
+              background: cAccent
+              onTap: {
+                let targetName = trim(renameTitle)
+                let lockName = selItem.protected && selItem.isBak != true
+                let targetFile = lockName ? selItem.file : trim(renameFile)
+                let rpc = selItem.isBak == true ? "rename-bak" : "rename"
+                if targetName != "" || targetFile != "" {
+                  actionOut = run("sh -c 'exec \"$HOME/.config/omalauncher/widgets/.my-store/store-ctl\" \"$1\" \"$2\" \"$3\" \"$4\"' _ ${sh(rpc)} ${sh(selItem.file)} ${sh(targetName)} ${sh(targetFile)}")
+                }
+              }
+              Text { text: "Save Rename"; fontSize: 14; bold: true; color: cBg }
+            }
+          }
+        }
+      }
+    }
+
+    // ===================== CONFIRM REMOVE / TRASH / DELETE .BAK / UNINSTALL MODALS =====================
+    if (confirmAction == "remove" || confirmAction == "remove-bak" || confirmAction == "trash-bak" || confirmAction == "delete-removed-bak" || confirmAction == "uninstall-bak") && selItem != null {
+      Box {
+        fill: true
+        align: center
+        padding: 24
+        background: alpha(black, 0.65)
+        onTap: confirmAction = ""
+        Column {
+          fill: width
+          gap: 12
+          padding: 18
+          radius: 18 * corners
+          background: cSurf
+          border: 1
+          borderColor: cBorder
+          onTap: {}
+          Text {
+            text: confirmAction == "remove-bak"
+              ? "Delete .bak File?"
+              : (confirmAction == "delete-removed-bak"
+                ? "Delete Backup Forever?"
+                : (confirmAction == "trash-bak"
+                  ? "Move .bak to Trash?"
+                  : (confirmAction == "uninstall-bak" ? "Uninstall Active App?" : "Move to Trash?")))
+            fontSize: 18
+            bold: true
+            color: cFg
+          }
+          Text {
+            text: confirmAction == "remove-bak"
+              ? "Permanently deletes ${selItem.bakFile ?? selItem.file} from ~/.config/omalauncher/widgets/. Any active .owl file is not removed."
+              : (confirmAction == "delete-removed-bak"
+                ? "Permanently deletes ${selItem.file} from .removed/ Trash. This cannot be undone."
+                : (confirmAction == "trash-bak"
+                  ? "Moves ${selItem.bakFile ?? selItem.file} into .removed/. You can restore it anytime from the Trash tab."
+                  : (confirmAction == "uninstall-bak"
+                    ? "Moves ${(selItem.matchedFile ?? '') != '' ? selItem.matchedFile : selItem.targetFile} into .removed/ Trash. Your .bak backup stays intact so you can reinstall anytime."
+                    : "This moves ${selItem.file} into .removed/. You can restore it anytime from the Trash tab.")))
+            fontSize: 14
+            color: cMuted
+          }
+          Row {
+            fill: width
+            gap: 10
+            Row {
+              weight: 1
+              justify: center
+              align: center
+              padding: [12, 10]
+              radius: 12 * corners
+              background: cBg
+              onTap: confirmAction = ""
+              Text { text: "Cancel"; fontSize: 14; color: cFg }
+            }
+            Row {
+              weight: 1
+              justify: center
+              align: center
+              padding: [12, 10]
+              radius: 12 * corners
+              background: (confirmAction == "uninstall-bak" || confirmAction == "trash-bak") ? cOrange : cRed
+              onTap: {
+                let rpc = confirmAction == "remove-bak"
+                  ? "remove-bak"
+                  : (confirmAction == "delete-removed-bak"
+                    ? "delete-removed-bak"
+                    : (confirmAction == "trash-bak"
+                      ? "trash-bak"
+                      : (confirmAction == "uninstall-bak" ? "uninstall-bak" : "remove")))
+                let targetArg = confirmAction == "remove" ? selItem.file : (selItem.bakFile ?? selItem.file)
+                actionOut = run("sh -c 'exec \"$HOME/.config/omalauncher/widgets/.my-store/store-ctl\" \"$1\" \"$2\"' _ ${sh(rpc)} ${sh(targetArg)}")
+              }
+              Text {
+                text: confirmAction == "remove-bak"
+                  ? "Delete .bak"
+                  : (confirmAction == "delete-removed-bak"
+                    ? "Delete Forever"
+                    : (confirmAction == "uninstall-bak" ? "Uninstall" : "Move to Trash"))
+                fontSize: 14
+                bold: true
+                color: cBg
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // ===================== PRE-INSTALL SAFETY INSPECTOR =====================
+    if inspectData != null {
+      let rep = inspectData.report ?? {}
+      let rMeta = rep.meta ?? {}
+      let rWarns = rep.warnings ?? []
+      let rCmds = rep.commands ?? []
+      let rUrls = rep.urls ?? []
+      let rCaps = rep.androidCaps ?? []
+      let rReqs = rep.requires ?? []
+      Box {
+        fill: true
+        background: cBg
+        Column {
+          fill: true
+          scroll: true
+          gap: 12
+          padding: [14, 10, 14, 0]
+
+          Column {
+            fill: width
+            gap: 8
+            padding: 14
+            radius: 18 * corners
+            background: cSurf
+            border: 1
+            borderColor: alpha(cAccent, 0.5)
+            Text {
+              text: rMeta.name ?? inspectData.targetFile
+              fontSize: 20
+              bold: true
+              color: cFg
+              ripple: false
+              onLongPress: { copyTextTitle = "Name"; copyTextValue = rMeta.name ?? inspectData.targetFile; haptic("light") }
+            }
+            Text {
+              text: "Target: ${inspectData.targetFile}"
+              font: mono
+              fontSize: 12
+              color: cMuted
+              ripple: false
+              onLongPress: { copyTextTitle = "Target File"; copyTextValue = inspectData.targetFile; haptic("light") }
+            }
+            Row {
+              fill: width
+              gap: 6
+              wrap: true
+              Pill { label: rMeta.owlType ?? "widget"; tint: cBlue }
+              Pill { label: "owl ${rMeta.owlLevel ?? 1}"; tint: cCyan }
+              if (rMeta.version ?? "") != "" { Pill { label: "v${rMeta.version}"; tint: cGreen } }
+              Pill { label: "${rep.lines ?? 0} lines · ${fmtBytes(rep.sizeBytes ?? 0)}"; tint: cMuted }
+            }
+            if (rMeta.description ?? "") != "" {
+              Text {
+                text: rMeta.description
+                fontSize: 13
+                color: cFg
+                ripple: false
+                onLongPress: { copyTextTitle = "Description"; copyTextValue = rMeta.description; haptic("light") }
+              }
+            }
+          }
+
+          let inspLocals = inspectData.previewLocals ?? []
+          if len(inspLocals) > 0 || (inspectData.previewLocal ?? "") != "" || (inspectData.previewRel ?? "") != "" || (inspectData.previewPrRel ?? "") != "" {
+            let inspPreviewSrc = (inspectData.previewLocal ?? "") != ""
+              ? inspectData.previewLocal
+              : ((inspectData.previewRel ?? "") != ""
+                ? "https://raw.githubusercontent.com/SimonSchubert/omarchy-widgets/HEAD/${inspectData.previewRel}"
+                : "https://raw.githubusercontent.com/${inspectData.previewPrRel}")
+            Column {
+              fill: width
+              gap: 8
+              padding: 14
+              radius: 16 * corners
+              background: cSurf
+              border: 1
+              borderColor: alpha(cBorder, 0.7)
+              Row {
+                fill: width
+                align: center
+                Text { text: len(inspLocals) > 1 ? "Previews (${len(inspLocals)})" : "Preview"; fontSize: 15; bold: true; color: cFg; weight: 1 }
+                Text { text: "Tap to zoom"; fontSize: 11; color: cMuted }
+              }
+              if len(inspLocals) > 1 {
+                Row {
+                  fill: width
+                  scroll: true
+                  gap: 10
+                  for pSrc, pIdx in inspLocals {
+                    Box {
+                      width: 146
+                      height: 196
+                      clip: true
+                      radius: 12 * corners
+                      background: cBg
+                      border: 1
+                      borderColor: alpha(cBorder, 0.6)
+                      onTap: viewImage = pSrc
+                      Image { src: pSrc; width: 146; height: 196; fit: cover; label: "Preview ${pIdx + 1}" }
+                    }
+                  }
+                }
+              } else {
+                Box {
+                  fill: width
+                  height: 210
+                  clip: true
+                  radius: 12 * corners
+                  background: cBg
+                  border: 1
+                  borderColor: alpha(cBorder, 0.6)
+                  onTap: viewImage = inspPreviewSrc
+                  if (inspectData.previewLocal ?? "") != "" {
+                    Image { src: inspectData.previewLocal; fill: width; height: 210; fit: contain; label: "Preview image" }
+                  } else if (inspectData.previewRel ?? "") != "" {
+                    Image { src: "https://raw.githubusercontent.com/SimonSchubert/omarchy-widgets/HEAD/${inspectData.previewRel}"; fill: width; height: 210; fit: contain; label: "Preview image" }
+                  } else {
+                    Image { src: "https://raw.githubusercontent.com/${inspectData.previewPrRel}"; fill: width; height: 210; fit: contain; label: "Preview image" }
+                  }
+                }
+              }
+            }
+          }
+
+          if rep.existsLocally == true {
+            Column {
+              fill: width
+              gap: 4
+              padding: 12
+              radius: 14 * corners
+              background: alpha(cYellow, 0.14)
+              border: 1
+              borderColor: alpha(cYellow, 0.5)
+              Text { text: "Existing File Will Be Replaced"; fontSize: 14; bold: true; color: cYellow }
+              Text {
+                text: "${inspectData.targetFile} already exists locally. Installing saves a .bak backup first."
+                style: small
+                color: cFg
+              }
+            }
+          }
+
+          if len(rWarns) > 0 {
+            Column {
+              fill: width
+              gap: 4
+              padding: 12
+              radius: 14 * corners
+              background: alpha(cRed, 0.12)
+              border: 1
+              borderColor: alpha(cRed, 0.5)
+              Text { text: "Safety Warnings"; fontSize: 14; bold: true; color: cRed }
+              for w in rWarns {
+                Text { text: "• ${w}"; style: small; color: cRed }
+              }
+            }
+          }
+
+          Column {
+            fill: width
+            gap: 8
+            padding: 14
+            radius: 16 * corners
+            background: cSurf
+            border: 1
+            borderColor: alpha(cBorder, 0.7)
+            Text { text: "Pre-Install Safety Inspector"; fontSize: 15; bold: true; color: cFg }
+
+            Text { text: "Shell Commands (${len(rCmds)})"; fontSize: 12; bold: true; color: cAccent }
+            if len(rCmds) == 0 {
+              Text { text: "None — no Linux shell commands"; style: small; color: cGreen }
+            } else {
+              for c in rCmds {
+                Text {
+                  text: c
+                  font: mono
+                  fontSize: 11
+                  color: cFg
+                  ripple: false
+                  onLongPress: { copyTextTitle = "Shell Command"; copyTextValue = c; haptic("light") }
+                }
+              }
+            }
+
+            Spacer { height: 1; fill: width; background: alpha(cBorder, 0.4) }
+            Text { text: "Network Endpoints (${len(rUrls)})"; fontSize: 12; bold: true; color: cCyan }
+            if len(rUrls) == 0 {
+              Text { text: "None — offline"; style: small; color: cGreen }
+            } else {
+              for u in rUrls {
+                Text {
+                  text: u
+                  font: mono
+                  fontSize: 11
+                  color: cFg
+                  ripple: false
+                  onLongPress: { copyTextTitle = "Network Endpoint"; copyTextValue = u; haptic("light") }
+                }
+              }
+            }
+
+            Spacer { height: 1; fill: width; background: alpha(cBorder, 0.4) }
+            Text { text: "Android Capabilities (${len(rCaps)})"; fontSize: 12; bold: true; color: cPurple }
+            Text {
+              text: len(rCaps) > 0 ? join(rCaps, ", ") : "None"
+              font: mono
+              fontSize: 11
+              color: len(rCaps) > 0 ? cFg : cGreen
+              ripple: false
+              onLongPress: {
+                if len(rCaps) > 0 { copyTextTitle = "Android Capabilities"; copyTextValue = join(rCaps, ", "); haptic("light") }
+              }
+            }
+
+            if len(rReqs) > 0 {
+              Spacer { height: 1; fill: width; background: alpha(cBorder, 0.4) }
+              Text { text: "Pacman Dependencies"; fontSize: 12; bold: true; color: cOrange }
+              Text {
+                text: join(rReqs, ", ")
+                font: mono
+                fontSize: 11
+                color: cFg
+                ripple: false
+                onLongPress: { copyTextTitle = "Pacman Dependencies"; copyTextValue = join(rReqs, ", "); haptic("light") }
+              }
+            }
+          }
+
+          let inspBackends = inspectData.backendFiles ?? []
+          let inspExecCount = inspectData.backendExecCount ?? 0
+          let wantInstBackends = installWithBackends && len(inspBackends) > 0
+          if len(inspBackends) > 0 {
+            Column {
+              fill: width
+              gap: 8
+              padding: 14
+              radius: 16 * corners
+              background: cSurf
+              border: 1
+              borderColor: installWithBackends ? alpha(cOrange, 0.55) : alpha(cBorder, 0.7)
+              Row {
+                fill: width
+                align: center
+                gap: 8
+                onTap: installWithBackends = !installWithBackends
+                Text {
+                  text: installWithBackends ? "☑" : "☐"
+                  fontSize: 15
+                  bold: true
+                  color: installWithBackends ? cOrange : cMuted
+                }
+                Column {
+                  weight: 1
+                  gap: 1
+                  Text {
+                    text: "Install backend files (${len(inspBackends)})"
+                    fontSize: 13
+                    bold: true
+                    color: cFg
+                  }
+                  Text {
+                    text: inspExecCount > 0
+                      ? "${inspExecCount} executable script(s) · backed up for Undo"
+                      : "Existing files backed up for Undo"
+                    fontSize: 10
+                    color: inspExecCount > 0 ? cOrange : cMuted
+                  }
+                }
+                Pill {
+                  label: installWithBackends ? "ON" : "OFF"
+                  tint: installWithBackends ? cOrange : cMuted
+                }
+              }
+              if installWithBackends {
+                Column {
+                  fill: width
+                  gap: 3
+                  padding: [10, 8]
+                  radius: 10 * corners
+                  background: alpha(cBg, 0.65)
+                  border: 1
+                  borderColor: alpha(cBorder, 0.45)
+                  for bf in inspBackends {
+                    Text {
+                      text: bf
+                      font: mono
+                      fontSize: 10
+                      color: cMuted
+                      maxLines: 2
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          Column {
+            fill: width
+            gap: 8
+            padding: 14
+            radius: 16 * corners
+            background: cSurf
+            border: 1
+            borderColor: alpha(cBorder, 0.7)
+            Row {
+              fill: width
+              align: center
+              onTap: showCodePreview = !showCodePreview
+              Text { text: "Source Code Preview"; fontSize: 14; bold: true; color: cFg; weight: 1 }
+              Text { text: showCodePreview ? "Hide ▴" : "Show ▾"; fontSize: 12; color: cAccent }
+            }
+            if showCodePreview {
+              Text {
+                text: rep.codePreview ?? ""
+                font: mono
+                fontSize: 10
+                color: cMuted
+                ripple: false
+                onLongPress: { copyTextTitle = "Source Code Preview"; copyTextValue = rep.codePreview ?? ""; haptic("light") }
+              }
+            }
+          }
+
+          Row {
+            fill: width
+            gap: 10
+            Row {
+              weight: 1
+              justify: center
+              align: center
+              padding: [12, 12]
+              radius: 14 * corners
+              background: cSurf
+              border: 1
+              borderColor: alpha(cBorder, 0.7)
+              onTap: inspectData = null
+              Text { text: "Cancel"; fontSize: 14; bold: true; color: cFg }
+            }
+            Row {
+              weight: 1
+              justify: center
+              align: center
+              padding: [12, 12]
+              radius: 14 * corners
+              background: cAccent
+              onTap: {
+                let instBackArg = wantInstBackends ? "1" : "0"
+                busyAction = "ext-install"
+                toast = wantInstBackends
+                  ? "Installing ${inspectData.targetFile} + ${len(inspBackends)} backend file(s)…"
+                  : "Installing ${inspectData.targetFile}…"
+                actionOut = run("sh -c 'exec \"$HOME/.config/omalauncher/widgets/.my-store/store-ctl\" ext-install \"$1\" \"$2\" \"$3\" \"$4\"' _ ${sh(inspectData.inspectKind)} ${sh(inspectData.inspectRef)} ${sh(inspectData.targetFile)} ${sh(instBackArg)}")
+              }
+              Text {
+                text: wantInstBackends
+                  ? (rep.existsLocally == true ? "Update + Backends" : "Install + Backends")
+                  : (rep.existsLocally == true ? "Update (.bak saved)" : "Install")
+                fontSize: 14
+                bold: true
+                color: cBg
+              }
+            }
+          }
+
+          Spacer { height: screenInset + 20 }
+        }
+      }
+    }
+
+    // ===================== ADD / CONFIGURE EXTERNAL SOURCE MODAL =====================
+    if addSourceOpen {
+      Box {
+        fill: true
+        align: center
+        padding: 18
+        background: alpha(black, 0.72)
+        onTap: addSourceOpen = false
+        Column {
+          fill: width
+          gap: 10
+          padding: 16
+          radius: 18 * corners
+          background: cSurf
+          border: 1
+          borderColor: cBorder
+          onTap: {}
+          Text {
+            text: editSourceId != "" ? "Edit External Source" : (newSrcKind == "personal_git" ? "Add Personal Git Repo" : "Add External Source")
+            fontSize: 17
+            bold: true
+            color: cFg
+          }
+          if editSourceId == "" {
+            Row {
+              fill: width
+              scroll: true
+              gap: 6
+              for k in [
+                {id: "github_repo", label: "GitHub Repo"},
+                {id: "github_gist", label: "Gist"},
+                {id: "json_feed", label: "JSON / LAN"},
+                {id: "local_dir", label: "Local Folder"},
+                {id: "personal_git", label: "Personal Git"}
+              ] {
+                Row {
+                  align: center
+                  padding: [10, 6]
+                  radius: 10 * corners
+                  background: newSrcKind == k.id ? cAccent : cBg
+                  onTap: newSrcKind = k.id
+                  Text { text: k.label; fontSize: 12; bold: newSrcKind == k.id; color: newSrcKind == k.id ? cBg : cFg }
+                }
+              }
+            }
+          }
+          Input {
+            color: cFg
+            text: newSrcName
+            placeholder: newSrcKind == "personal_git" ? "Profile name (e.g. GitHub / Codeberg)" : "Display name (e.g. Community Pack)"
+            onChange: newSrcName = value
+          }
+          Input {
+            color: cFg
+            text: newSrcUrl
+            placeholder: newSrcKind == "github_repo"
+              ? "owner/repo or https://github.com/..."
+              : (newSrcKind == "github_gist"
+                ? "Gist ID or https://gist.github.com/..."
+                : (newSrcKind == "json_feed"
+                  ? "https://192.168.1.20/store.json"
+                  : (newSrcKind == "local_dir"
+                    ? "~/Sync/owl-widgets"
+                    : "https://github.com/you/repo.git")))
+            onChange: newSrcUrl = value
+          }
+          if newSrcKind == "personal_git" {
+            Input {
+              color: cFg
+              text: newSrcAuthorName
+              placeholder: "Optional Git user.name for this repo"
+              onChange: newSrcAuthorName = value
+            }
+            Input {
+              color: cFg
+              text: newSrcAuthorEmail
+              placeholder: "Optional Git user.email for this repo"
+              onChange: newSrcAuthorEmail = value
+            }
+          }
+          if newSrcKind == "json_feed" {
+            Input {
+              color: cFg
+              text: newSrcPin
+              placeholder: "Optional TLS SHA-256 pin (self-signed LAN)"
+              onChange: newSrcPin = value
+            }
+          }
+          Row {
+            fill: width
+            gap: 10
+            Row {
+              weight: 1
+              justify: center
+              align: center
+              padding: [12, 10]
+              radius: 12 * corners
+              background: cBg
+              onTap: {
+                addSourceOpen = false
+                editSourceId = ""
+              }
+              Text { text: "Cancel"; fontSize: 14; color: cFg }
+            }
+            Row {
+              weight: 1
+              justify: center
+              align: center
+              padding: [12, 10]
+              radius: 12 * corners
+              background: cAccent
+              onTap: {
+                if trim(newSrcUrl) != "" {
+                  if editSourceId != "" {
+                    actionOut = run("sh -c 'exec \"$HOME/.config/omalauncher/widgets/.my-store/store-ctl\" ext-update-source \"$1\" \"$2\" \"$3\" \"$4\" \"$5\" \"$6\"' _ ${sh(editSourceId)} ${sh(newSrcName)} ${sh(newSrcUrl)} ${sh(newSrcPin)} ${sh(newSrcAuthorName)} ${sh(newSrcAuthorEmail)}")
+                  } else {
+                    actionOut = run("sh -c 'exec \"$HOME/.config/omalauncher/widgets/.my-store/store-ctl\" ext-add-source \"$1\" \"$2\" \"$3\" \"$4\" \"$5\" \"$6\"' _ ${sh(newSrcKind)} ${sh(newSrcName)} ${sh(newSrcUrl)} ${sh(newSrcPin)} ${sh(newSrcAuthorName)} ${sh(newSrcAuthorEmail)}")
+                  }
+                }
+              }
+              Text { text: editSourceId != "" ? "Update Source" : "Save Source"; fontSize: 14; bold: true; color: cBg }
+            }
+          }
+        }
+      }
+    }
+
+    // ===================== IMAGE VIEWER MODAL =====================
+    if viewImage != "" {
+      Box {
+        fill: true
+        padding: [16, 20, 16, 20 + screenInset]
+        background: alpha(black, 0.92)
+        onTap: viewImage = ""
+        Column {
+          fill: true
+          gap: 10
+          Row {
+            fill: width
+            align: center
+            Text { text: "Preview"; fontSize: 15; bold: true; color: white; weight: 1 }
+            Row {
+              align: center
+              padding: [12, 6]
+              radius: 12 * corners
+              background: alpha(white, 0.16)
+              onTap: viewImage = ""
+              Text { text: "Close"; fontSize: 13; bold: true; color: white }
+            }
+          }
+          Image {
+            src: viewImage
+            fill: true
+            weight: 1
+            fit: contain
+            label: "Full size preview"
+          }
+        }
+      }
+    }
+
+    // ===================== SELECT & COPY TEXT MODAL =====================
+    if copyTextValue != "" {
+      Box {
+        fill: true
+        align: center
+        padding: 20
+        background: alpha(black, 0.72)
+        onTap: copyTextValue = ""
+        Column {
+          fill: width
+          gap: 10
+          padding: 16
+          radius: 18 * corners
+          background: cSurf
+          border: 1
+          borderColor: cBorder
+          onTap: {}
+          Row {
+            fill: width
+            align: center
+            gap: 8
+            Text { text: copyTextTitle != "" ? copyTextTitle : "Select Text"; fontSize: 16; bold: true; color: cFg; weight: 1; maxLines: 1 }
+            Text { text: "Long-press text to select"; fontSize: 11; color: cMuted }
+          }
+          Input {
+            color: cFg
+            text: copyTextValue
+            lines: 10
+            font: mono
+            fontSize: 12
+            underline: false
+            onChange: {}
+          }
+          Row {
+            fill: width
+            gap: 10
+            Row {
+              weight: 1
+              justify: center
+              align: center
+              padding: [12, 10]
+              radius: 12 * corners
+              background: cBg
+              onTap: copyTextValue = ""
+              Text { text: "Close"; fontSize: 14; color: cFg }
+            }
+            Row {
+              weight: 1
+              justify: center
+              align: center
+              padding: [12, 10]
+              radius: 12 * corners
+              background: cAccent
+              onTap: {
+                copy(copyTextValue)
+                copyTextValue = ""
+                toast = "Copied to clipboard"
+              }
+              Text { text: "Copy All"; fontSize: 14; bold: true; color: cBg }
+            }
+          }
+        }
+      }
+    }
+
+    // ===================== UNDO POPUP / TOAST BANNER =====================
+    if undoData != null {
+      Box {
+        align: bottom
+        fill: true
+        padding: [14, 0, 14, 16 + screenInset]
+        Row {
+          fill: width
+          align: center
+          gap: 10
+          padding: [14, 10]
+          radius: 16 * corners
+          background: cSurf
+          border: 1
+          borderColor: alpha(cAccent, 0.7)
+          Text { text: undoData.label ?? "Action done"; fontSize: 13; bold: true; color: cFg; weight: 1; maxLines: 2 }
+          Row {
+            align: center
+            gap: 4
+            padding: [12, 6]
+            radius: 10 * corners
+            background: cAccent
+            onTap: {
+              let u = undoData
+              if u.kind == "preview" {
+                uploadedPreviews = set(uploadedPreviews, u.file, u.prevList)
+                undoData = null
+                toast = "Restored preview image"
+              } else {
+                undoInFlight = true
+                busyAction = "undo"
+                actionOut = run("sh -c 'exec \"$HOME/.config/omalauncher/widgets/.my-store/store-ctl\" \"$1\" \"$2\" \"$3\" \"$4\"' _ ${sh(u.rpc)} ${sh(u.a1 ?? '')} ${sh(u.a2 ?? '')} ${sh(u.a3 ?? '')}")
+              }
+            }
+            Text { text: "↺ Undo"; fontSize: 12; bold: true; color: cBg }
+          }
+          Row {
+            padding: [6, 4]
+            onTap: undoData = null
+            Text { text: "✕"; fontSize: 13; color: cMuted }
+          }
+        }
+      }
+    } else if toast != "" {
+      Box {
+        align: bottom
+        fill: true
+        padding: [16, 0, 16, 16 + screenInset]
+        Row {
+          align: center
+          gap: 10
+          padding: [14, 10]
+          radius: 16 * corners
+          background: cFg
+          onTap: toast = ""
+          Text { text: toast; fontSize: 13; bold: true; color: cBg; maxLines: 2 }
+          Text { text: "✕"; fontSize: 12; color: alpha(cBg, 0.7) }
+        }
+      }
+    }
+  }
+}

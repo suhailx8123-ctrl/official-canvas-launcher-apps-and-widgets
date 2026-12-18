@@ -1,0 +1,2 @@
+#!/bin/bash
+exec python3 "$HOME/.config/omalauncher/widgets/.my-store/store_backend.py" "$@"
