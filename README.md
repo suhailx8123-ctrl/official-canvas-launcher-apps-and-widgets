@@ -1,4 +1,4 @@
-# Github2
+# Official Canvas launcher Apps & Widgets
 
 Apps, widgets, faces, and panels published from My Store.
 
