@@ -17,4 +17,15 @@ Android-style App Info screen for Linux, Owl, and Android apps with Storage & ca
 - [`/usr/local/bin/omalauncher-app-open-as`](apps/app-info/backend/usr/local/bin/omalauncher-app-open-as)
 <!-- OWL-STORE:END:apps/app-info/app-info.owl -->
 
+<!-- OWL-STORE:START:apps/tar-forge/tar-forge.owl -->
+### TarForge
+
+**Type:** `app` · **Version:** `v1.0` · **File:** [`apps/tar-forge/tar-forge.owl`](apps/tar-forge/tar-forge.owl)
+
+Browse, inspect, verify, create, rename, delete, and install/restore .tar.gz archives and Omalauncher backups
+
+**Backend files:**
+- [`/root/.config/omalauncher/widgets/.tar-manager/tar-ctl`](apps/tar-forge/backend/root/.config/omalauncher/widgets/.tar-manager/tar-ctl)
+<!-- OWL-STORE:END:apps/tar-forge/tar-forge.owl -->
+
 <!-- OWL-STORE:CATALOG:END -->

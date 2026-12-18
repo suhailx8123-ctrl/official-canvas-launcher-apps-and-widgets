@@ -1,0 +1,803 @@
+app "TarForge" {
+  meta {
+    owl: 32
+    description: "Browse, inspect, verify, create, rename, delete, and install/restore .tar.gz archives and Omalauncher backups"
+    version: "1.0"
+    license: "MIT"
+    category: "system"
+  }
+
+  title: selectedPath != "" ? (detail.name ?? "archive") : "TarForge"
+  back: selectedPath != "" || showBackup || modal != ""
+  onBack: {
+    if modal != "" {
+      modal = ""
+      modalArg = ""
+    } else if showBackup {
+      showBackup = false
+    } else if selectedPath != "" {
+      selectedPath = ""
+      entryQuery = ""
+    }
+  }
+  edge: true
+
+  icon: """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+    <rect width="256" height="256" rx="56" fill="#1A1B26"/>
+    <rect x="44" y="48" width="168" height="160" rx="28" fill="#24283B" stroke="currentColor" stroke-width="10"/>
+    <rect x="114" y="48" width="28" height="160" fill="currentColor" fill-opacity="0.22"/>
+    <rect x="118" y="64" width="20" height="14" rx="4" fill="currentColor"/>
+    <rect x="118" y="90" width="20" height="14" rx="4" fill="currentColor"/>
+    <rect x="118" y="116" width="20" height="14" rx="4" fill="currentColor"/>
+    <rect x="106" y="146" width="44" height="36" rx="10" fill="currentColor"/>
+    <circle cx="128" cy="164" r="7" fill="#1A1B26"/>
+  </svg>"""
+
+  state folderFilter = "all" persist
+  state customDir = "" persist
+  state searchQ = ""
+  state selectedPath = ""
+  state entryQuery = ""
+  state destPath = "/"
+  state skipStyle = false
+  state autoBackup = true
+  state fixPerms = true
+  state updateIncludeNew = false
+  state modal = ""          // "", "install", "update", "delete", "rename", "extract-one"
+  state modalArg = ""
+  state renameDraft = ""
+  state showBackup = false
+  state backupKind = "longpress"
+  state backupDir = "/home/pain" persist
+  state backupName = ""
+  state busy = false
+  state toast = ""
+  state toastOk = true
+  state actionRaw = ""
+  state verifyMsg = ""
+  state verifyOk = true
+  state scanRev = 0
+
+  source scan = cmd("sh -c 'exec ~/.config/omalauncher/widgets/.tar-manager/tar-ctl scan \"$1\" # \"$2\"' _ ${sh(customDir)} ${sh(str(scanRev))}") every 60s json optional
+  source detail = cmd("sh -c 'if [ -n \"$1\" ]; then exec ~/.config/omalauncher/widgets/.tar-manager/tar-ctl inspect \"$1\"; else echo \"{}\"; fi' _ ${sh(selectedPath)}") json optional
+
+  on actionRaw {
+    busy = false
+    if value != "" {
+      let r = parseJson(value)
+      if r != null {
+        toastOk = r.ok == true
+        toast = r.msg ?? (r.ok == true ? "Done" : "Failed")
+        if r.ok == true {
+          if modal == "delete" {
+            selectedPath = ""
+            entryQuery = ""
+          } else if modal == "rename" && r.path != null {
+            selectedPath = r.path
+          }
+          if showBackup {
+            showBackup = false
+            backupName = ""
+          }
+          modal = ""
+          modalArg = ""
+          scanRev = scanRev + 1
+          refresh()
+        }
+      } else {
+        toastOk = false
+        toast = value
+      }
+      actionRaw = ""
+    }
+  }
+
+  on detail {
+    if value != null && value.ok == true && selectedPath != "" {
+      destPath = value.defaultDest ?? (value.rootRel == true ? "/" : "/tmp/extract")
+      verifyMsg = ""
+    }
+  }
+
+  let allItems = scan.items ?? []
+  let q = lower(trim(searchQ))
+  let folderItems = folderFilter == "all" ? allItems : folderFilter == "installed" ? allItems.filter(it => it.installed == true) : allItems.filter(it => it.folder == folderFilter)
+  let shownItems = q == "" ? folderItems : folderItems.filter(it => contains(lower(it.name), q) || contains(lower(it.dir), q) || any(it.tags ?? [], t => contains(lower(t), q)) || (it.installed == true && contains("installed", q)))
+  let folders = [
+    {id: "all", label: "all", n: len(allItems)},
+    {id: "installed", label: "installed", n: count(allItems, x => x.installed == true)},
+    {id: "pain", label: "pain", n: count(allItems, x => x.folder == "pain")},
+    {id: "root", label: "root", n: count(allItems, x => x.folder == "root")},
+    {id: "downloads", label: "dl", n: count(allItems, x => x.folder == "downloads")},
+    {id: "sdcard", label: "sd", n: count(allItems, x => x.folder == "sdcard")}
+  ]
+  let entries = detail.entries ?? []
+  let eq = lower(trim(entryQuery))
+  let shownEntries = eq == "" ? entries : entries.filter(e => contains(lower(e.name), eq))
+  let isOmalauncher = contains(detail.tags ?? [], "omalauncher")
+  let hasStyle = contains(detail.tags ?? [], "style.toml")
+
+  component Chip(label, tint, active) {
+    Row {
+      padding: [10, 6]
+      radius: 12 * corners
+      background: active ? alpha(tint, 0.18) : alpha(surface, 0.85)
+      border: 1
+      borderColor: active ? tint : alpha(border, 0.7)
+      Text { text: label; fontSize: 12; fontWeight: active ? 600 : 400; color: active ? tint : muted; maxLines: 1 }
+    }
+  }
+
+  component ActionBtn(label, tint, filled) {
+    Row {
+      weight: 1
+      align: center
+      justify: center
+      padding: [10, 11]
+      radius: 12 * corners
+      background: filled ? tint : alpha(tint, 0.14)
+      border: 1
+      borderColor: filled ? tint : alpha(tint, 0.55)
+      Text { text: label; fontSize: 13; fontWeight: 600; color: filled ? background : tint; maxLines: 1 }
+    }
+  }
+
+  component ToggleRow(label, sub, on) {
+    Row {
+      fill: width
+      align: center
+      gap: 10
+      padding: [12, 10]
+      radius: 12 * corners
+      background: alpha(surface, 0.75)
+      border: 1
+      borderColor: on ? alpha(accent, 0.6) : alpha(border, 0.5)
+      Column {
+        weight: 1
+        gap: 1
+        Text { text: label; fontSize: 13; fontWeight: 500; color: foreground }
+        Text { text: sub; fontSize: 11; color: muted }
+      }
+      Box {
+        width: 40
+        height: 24
+        radius: 12
+        background: on ? accent : alpha(border, 0.65)
+        align: on ? "end" : "start"
+        padding: 3
+        Box { size: 18; radius: 9; background: background }
+      }
+    }
+  }
+
+  Box {
+    fill: true
+    background: background
+
+    Column {
+      fill: true
+      gap: 10
+      padding: [12, 8, 12, 0]
+
+      if toast != "" {
+        Row {
+          fill: width
+          align: center
+          gap: 8
+          padding: [12, 10]
+          radius: 12 * corners
+          background: toastOk ? alpha(green, 0.14) : alpha(red, 0.14)
+          border: 1
+          borderColor: toastOk ? green : red
+          onTap: toast = ""
+          Text { text: toast; fontSize: 12; color: toastOk ? green : red; weight: 1; maxLines: 3 }
+          Text { text: "✕"; fontSize: 12; color: muted }
+        }
+      }
+
+      if selectedPath == "" && !showBackup {
+        // HOME LIST VIEW
+        Row {
+          fill: width
+          align: center
+          gap: 8
+          Row {
+            weight: 1
+            align: center
+            gap: 8
+            padding: [12, 2]
+            radius: 14 * corners
+            background: surface
+            border: 1
+            borderColor: alpha(border, 0.6)
+            Text { text: "⌕"; fontSize: 15; color: muted }
+            Input {
+              text: searchQ
+              placeholder: "Filter archives…"
+              underline: false
+              fontSize: 14
+              weight: 1
+              onChange: searchQ = value
+            }
+            if searchQ != "" {
+              Text { text: "✕"; fontSize: 12; color: muted; padding: [4, 2]; onTap: searchQ = "" }
+            }
+          }
+          Box {
+            onTap: {
+              haptic("light")
+              showBackup = true
+              backupKind = "longpress"
+              backupName = ""
+            }
+            Chip { label: "+ backup"; tint: accent; active: true }
+          }
+          Box {
+            size: 34
+            radius: 12 * corners
+            background: surface
+            border: 1
+            borderColor: alpha(border, 0.6)
+            align: center
+            onTap: { haptic("light"); scanRev = scanRev + 1; refresh() }
+            Text { text: "↻"; fontSize: 16; color: muted }
+          }
+        }
+
+        Row {
+          fill: width
+          gap: 6
+          scroll: true
+          for f in folders key f.id {
+            Box {
+              onTap: { haptic("light"); folderFilter = f.id }
+              Chip { label: "${f.label} ${f.n}"; tint: accent; active: folderFilter == f.id }
+            }
+          }
+          if customDir != "" {
+            Box {
+              onTap: { haptic("light"); folderFilter = "custom" }
+              Chip { label: "custom"; tint: cyan; active: folderFilter == "custom" }
+            }
+          }
+        }
+
+        Row {
+          fill: width
+          align: center
+          gap: 8
+          padding: [10, 2]
+          radius: 12 * corners
+          background: alpha(surface, 0.7)
+          border: 1
+          borderColor: alpha(border, 0.45)
+          Text { text: "dir:"; fontSize: 12; color: muted }
+          Input {
+            text: customDir
+            placeholder: "Extra folder (e.g. /sdcard/Documents)"
+            underline: false
+            fontSize: 12
+            font: mono
+            weight: 1
+            onSubmit: { customDir = trim(value); if trim(value) != "" { folderFilter = "custom" }; scanRev = scanRev + 1 }
+          }
+          if customDir != "" {
+            Text { text: "✕"; fontSize: 12; color: muted; padding: [4, 2]; onTap: { customDir = ""; if folderFilter == "custom" { folderFilter = "all" }; scanRev = scanRev + 1 } }
+          }
+        }
+
+        Column {
+          weight: 1
+          fill: width
+          scroll: true
+          gap: 8
+          onPull: { scanRev = scanRev + 1; refresh() }
+
+          if scan == null {
+            Text { text: "Scanning archives…"; fontSize: 13; color: muted; padding: 16; align: center; fill: width }
+          } else if len(shownItems) == 0 {
+            Column {
+              fill: width
+              align: center
+              gap: 6
+              padding: [16, 36]
+              Text { text: "No .tar.gz archives found"; fontSize: 14; fontWeight: 600; color: foreground }
+              Text { text: "Tap + backup or add an extra folder above."; fontSize: 12; color: muted; align: center }
+            }
+          } else {
+            for it in shownItems key it.path {
+              Column {
+                fill: width
+                gap: 6
+                padding: 12
+                radius: 14 * corners
+                background: surface
+                border: 1
+                borderColor: !it.valid ? alpha(red, 0.7) : it.exactMatch == true ? alpha(green, 0.75) : alpha(border, 0.65)
+                onTap: {
+                  haptic("light")
+                  selectedPath = it.path
+                  entryQuery = ""
+                  verifyMsg = ""
+                  skipStyle = false
+                  updateIncludeNew = false
+                  autoBackup = it.rootRel == true
+                  fixPerms = it.rootRel == true
+                }
+                Row {
+                  fill: width
+                  align: center
+                  gap: 8
+                  Text { text: it.valid ? "📦" : "⚠"; fontSize: 16 }
+                  Column {
+                    weight: 1
+                    gap: 2
+                    Text { text: it.name; fontSize: 14; fontWeight: 600; color: foreground; maxLines: 1 }
+                    Text { text: "${it.dir} · ${it.mtimeText}"; fontSize: 11; color: muted; maxLines: 1 }
+                  }
+                  Text { text: it.sizeText; fontSize: 12; fontWeight: 600; color: accent }
+                }
+                Row {
+                  fill: width
+                  align: center
+                  gap: 6
+                  wrap: true
+                  if it.exactMatch == true {
+                    Text { text: "✓ installed"; fontSize: 10; fontWeight: 600; color: green; padding: [7, 2]; radius: 8 * corners; background: alpha(green, 0.16) }
+                  } else if it.installed == true {
+                    let delta = (it.diffCount ?? 0) + (it.missingCount ?? 0)
+                    Text {
+                      text: delta > 0 ? "installed · ${delta} changed" : "✓ installed"
+                      fontSize: 10
+                      fontWeight: 600
+                      color: delta > 0 ? yellow : green
+                      padding: [7, 2]
+                      radius: 8 * corners
+                      background: delta > 0 ? alpha(yellow, 0.16) : alpha(green, 0.16)
+                    }
+                  } else if it.rootRel == true && ((it.diffCount ?? 0) + (it.missingCount ?? 0)) > 0 {
+                    Text { text: "${(it.diffCount ?? 0) + (it.missingCount ?? 0)} changed"; fontSize: 10; color: yellow; padding: [7, 2]; radius: 8 * corners; background: alpha(yellow, 0.14) }
+                  }
+                  Text { text: it.folder; fontSize: 10; color: muted; padding: [7, 2]; radius: 8 * corners; background: alpha(background, 0.8) }
+                  Text { text: "${it.entries} entries"; fontSize: 10; color: muted; padding: [7, 2]; radius: 8 * corners; background: alpha(background, 0.8) }
+                  if it.rootRel {
+                    Text { text: "root-rel"; fontSize: 10; color: cyan; padding: [7, 2]; radius: 8 * corners; background: alpha(cyan, 0.14) }
+                  }
+                  for tg in it.tags ?? [] key tg {
+                    Text { text: tg; fontSize: 10; color: accent; padding: [7, 2]; radius: 8 * corners; background: alpha(accent, 0.14) }
+                  }
+                  if !it.valid {
+                    Text { text: "corrupt"; fontSize: 10; color: red; padding: [7, 2]; radius: 8 * corners; background: alpha(red, 0.14) }
+                  }
+                }
+              }
+            }
+          }
+          Spacer { height: screenInset + 12 }
+        }
+      } else if showBackup {
+        // CREATE BACKUP VIEW
+        Column {
+          weight: 1
+          fill: width
+          scroll: true
+          gap: 12
+
+          Text { text: "Create backup archive"; fontSize: 18; fontWeight: 600; color: foreground }
+
+          Column {
+            gap: 6
+            Text { text: "Backup preset"; style: label; color: muted }
+            Row {
+              fill: width
+              gap: 8
+              Box {
+                weight: 1
+                onTap: { haptic("light"); backupKind = "longpress" }
+                Column {
+                  fill: width
+                  gap: 3
+                  padding: 12
+                  radius: 12 * corners
+                  background: backupKind == "longpress" ? alpha(accent, 0.16) : surface
+                  border: 1
+                  borderColor: backupKind == "longpress" ? accent : alpha(border, 0.65)
+                  Text { text: "Long-press menu"; fontSize: 13; fontWeight: 600; color: backupKind == "longpress" ? accent : foreground }
+                  Text { text: "Drawers, strip, app-info, helpers, style.toml"; fontSize: 11; color: muted }
+                }
+              }
+              Box {
+                weight: 1
+                onTap: { haptic("light"); backupKind = "full" }
+                Column {
+                  fill: width
+                  gap: 3
+                  padding: 12
+                  radius: 12 * corners
+                  background: backupKind == "full" ? alpha(accent, 0.16) : surface
+                  border: 1
+                  borderColor: backupKind == "full" ? accent : alpha(border, 0.65)
+                  Text { text: "Full config"; fontSize: 13; fontWeight: 600; color: backupKind == "full" ? accent : foreground }
+                  Text { text: "Entire .config/omalauncher + /usr/local/bin scripts"; fontSize: 11; color: muted }
+                }
+              }
+            }
+          }
+
+          Column {
+            gap: 4
+            Text { text: "Save to folder"; style: label; color: muted }
+            Row {
+              fill: width
+              padding: [12, 2]
+              radius: 12 * corners
+              background: surface
+              border: 1
+              borderColor: alpha(border, 0.6)
+              Input { text: backupDir; placeholder: "/home/pain"; underline: false; font: mono; fontSize: 13; weight: 1; onChange: backupDir = value }
+            }
+            Row {
+              gap: 6
+              Box { onTap: backupDir = "/home/pain"; Chip { label: "/home/pain"; tint: accent; active: backupDir == "/home/pain" } }
+              Box { onTap: backupDir = "/sdcard/Download"; Chip { label: "/sdcard/Download"; tint: accent; active: backupDir == "/sdcard/Download" } }
+              Box { onTap: backupDir = "/root"; Chip { label: "/root"; tint: accent; active: backupDir == "/root" } }
+            }
+          }
+
+          Column {
+            gap: 4
+            Text { text: "Filename (optional)"; style: label; color: muted }
+            Row {
+              fill: width
+              padding: [12, 2]
+              radius: 12 * corners
+              background: surface
+              border: 1
+              borderColor: alpha(border, 0.6)
+              Input { text: backupName; placeholder: "auto timestamped .tar.gz"; underline: false; font: mono; fontSize: 13; weight: 1; onChange: backupName = value }
+            }
+          }
+
+          Row {
+            fill: width
+            gap: 8
+            Box {
+              weight: 1
+              onTap: showBackup = false
+              ActionBtn { label: "Cancel"; tint: muted; filled: false }
+            }
+            Box {
+              weight: 1.5
+              onTap: {
+                if !busy {
+                  busy = true
+                  haptic("medium")
+                  actionRaw = run("sh -c 'exec ~/.config/omalauncher/widgets/.tar-manager/tar-ctl create-backup \"$1\" \"$2\" \"$3\"' _ ${sh(backupKind)} ${sh(backupDir)} ${sh(backupName)}")
+                }
+              }
+              ActionBtn { label: busy ? "Creating…" : "Create .tar.gz"; tint: accent; filled: true }
+            }
+          }
+          Spacer { height: screenInset + 12 }
+        }
+      } else {
+        // ARCHIVE INSPECT & INSTALL VIEW
+        Column {
+          weight: 1
+          fill: width
+          scroll: true
+          gap: 10
+
+          if detail == null || detail.ok != true {
+            Text { text: detail == null ? "Reading archive…" : (detail.msg ?? "Failed to read archive"); fontSize: 13; color: detail == null ? muted : red; padding: 12 }
+          } else {
+            Column {
+              fill: width
+              gap: 6
+              padding: 12
+              radius: 14 * corners
+              background: surface
+              border: 1
+              borderColor: alpha(border, 0.65)
+              Text { text: detail.name; fontSize: 16; fontWeight: 600; color: foreground }
+              Text { text: detail.path; fontSize: 11; font: mono; color: muted }
+              Row {
+                gap: 6
+                wrap: true
+                if detail.exactMatch == true {
+                  Text { text: "✓ installed"; fontSize: 11; fontWeight: 600; color: green; padding: [7, 2]; radius: 8 * corners; background: alpha(green, 0.16) }
+                } else if detail.installed == true {
+                  let delta = (detail.diffCount ?? 0) + (detail.missingCount ?? 0)
+                  Text {
+                    text: delta > 0 ? "installed · ${delta} changed" : "✓ installed"
+                    fontSize: 11
+                    fontWeight: 600
+                    color: delta > 0 ? yellow : green
+                    padding: [7, 2]
+                    radius: 8 * corners
+                    background: delta > 0 ? alpha(yellow, 0.16) : alpha(green, 0.16)
+                  }
+                } else if detail.rootRel == true && ((detail.diffCount ?? 0) + (detail.missingCount ?? 0)) > 0 {
+                  Text { text: "${(detail.diffCount ?? 0) + (detail.missingCount ?? 0)} changed vs live"; fontSize: 11; color: yellow; padding: [7, 2]; radius: 8 * corners; background: alpha(yellow, 0.14) }
+                }
+                Text { text: detail.sizeText; fontSize: 11; fontWeight: 600; color: accent; padding: [7, 2]; radius: 8 * corners; background: alpha(accent, 0.14) }
+                Text { text: "${detail.total} entries"; fontSize: 11; color: muted; padding: [7, 2]; radius: 8 * corners; background: alpha(background, 0.8) }
+                Text { text: detail.mtimeText; fontSize: 11; color: muted; padding: [7, 2]; radius: 8 * corners; background: alpha(background, 0.8) }
+                for tg in detail.tags ?? [] key tg {
+                  Text { text: tg; fontSize: 11; color: cyan; padding: [7, 2]; radius: 8 * corners; background: alpha(cyan, 0.14) }
+                }
+              }
+            }
+
+            Row {
+              fill: width
+              gap: 6
+              Box {
+                weight: 1.3
+                onTap: { haptic("medium"); modal = "install" }
+                ActionBtn { label: detail.rootRel == true ? (detail.exactMatch == true ? "Reinstall" : "Install / Restore") : "Extract"; tint: accent; filled: true }
+              }
+              if detail.canUpdate == true {
+                let delta = (detail.diffCount ?? 0) + (detail.missingCount ?? 0)
+                Box {
+                  weight: 1.05
+                  onTap: { haptic("medium"); updateIncludeNew = false; modal = "update" }
+                  ActionBtn { label: delta > 0 ? "Update (${delta})" : "Update"; tint: delta > 0 ? yellow : green; filled: false }
+                }
+              }
+              Box {
+                weight: 0.85
+                onTap: {
+                  if !busy {
+                    busy = true
+                    haptic("light")
+                    actionRaw = run("sh -c 'exec ~/.config/omalauncher/widgets/.tar-manager/tar-ctl verify \"$1\"' _ ${sh(selectedPath)}")
+                  }
+                }
+                ActionBtn { label: "Verify"; tint: cyan; filled: false }
+              }
+            }
+
+            Row {
+              fill: width
+              gap: 6
+              Box {
+                weight: 1
+                onTap: { haptic("light"); renameDraft = detail.name; modal = "rename" }
+                ActionBtn { label: "Rename"; tint: foreground; filled: false }
+              }
+              Box {
+                weight: 1
+                onTap: { haptic("light"); copy(detail.path); toastOk = true; toast = "Copied path to clipboard" }
+                ActionBtn { label: "Copy path"; tint: muted; filled: false }
+              }
+              Box {
+                weight: 1
+                onTap: { haptic("medium"); modal = "delete" }
+                ActionBtn { label: "Delete"; tint: red; filled: false }
+              }
+            }
+
+            Column {
+              fill: width
+              gap: 6
+              padding: 12
+              radius: 14 * corners
+              background: surface
+              border: 1
+              borderColor: alpha(border, 0.55)
+              Text { text: "Extract destination"; style: label; color: muted }
+              Row {
+                fill: width
+                padding: [10, 2]
+                radius: 10 * corners
+                background: background
+                border: 1
+                borderColor: alpha(border, 0.6)
+                Input { text: destPath; placeholder: "/"; underline: false; font: mono; fontSize: 13; weight: 1; onChange: destPath = value }
+              }
+              Row {
+                gap: 6
+                wrap: true
+                Box { onTap: destPath = "/"; Chip { label: "/"; tint: accent; active: destPath == "/" } }
+                Box { onTap: destPath = "/tmp/extract"; Chip { label: "/tmp/extract"; tint: accent; active: destPath == "/tmp/extract" } }
+                Box { onTap: destPath = "/home/pain"; Chip { label: "/home/pain"; tint: accent; active: destPath == "/home/pain" } }
+                Box { onTap: destPath = "/root"; Chip { label: "/root"; tint: accent; active: destPath == "/root" } }
+              }
+              if hasStyle {
+                Box { onTap: skipStyle = !skipStyle; ToggleRow { label: "Skip style.toml"; sub: "Keep current theme, wallpaper & gestures"; on: skipStyle } }
+              }
+              if destPath == "/" && isOmalauncher {
+                Box { onTap: autoBackup = !autoBackup; ToggleRow { label: "Auto-backup current config"; sub: "Saves /tmp/pre-restore-*.tar.gz before restoring"; on: autoBackup } }
+                Box { onTap: fixPerms = !fixPerms; ToggleRow { label: "Fix helper script permissions"; sub: "Runs chmod 755 on open-as, edit, dock-ctl, app-info-ctl"; on: fixPerms } }
+              }
+            }
+
+            Row {
+              fill: width
+              align: center
+              gap: 8
+              Text { text: "Contents (${len(shownEntries)}${detail.truncated ? "+" : ""})"; style: label; color: muted }
+              Row {
+                weight: 1
+                padding: [10, 0]
+                radius: 10 * corners
+                background: surface
+                border: 1
+                borderColor: alpha(border, 0.5)
+                Input { text: entryQuery; placeholder: "Filter files…"; underline: false; fontSize: 12; weight: 1; onChange: entryQuery = value }
+              }
+            }
+
+            Column {
+              fill: width
+              gap: 4
+              for e in shownEntries key e.name {
+                Row {
+                  fill: width
+                  align: center
+                  gap: 8
+                  padding: [10, 8]
+                  radius: 10 * corners
+                  background: alpha(surface, 0.72)
+                  border: 1
+                  borderColor: alpha(border, 0.4)
+                  onTap: {
+                    if !e.dir {
+                      haptic("light")
+                      modalArg = e.name
+                      modal = "extract-one"
+                    }
+                  }
+                  Text { text: e.dir ? "📁" : "📄"; fontSize: 13 }
+                  Text { text: e.name; fontSize: 12; font: mono; color: e.dir ? muted : foreground; weight: 1; maxLines: 2 }
+                  if e.state == "changed" {
+                    Text { text: "changed"; fontSize: 9; fontWeight: 600; color: yellow; padding: [5, 1]; radius: 6 * corners; background: alpha(yellow, 0.16) }
+                  } else if e.state == "missing" {
+                    Text { text: "missing"; fontSize: 9; fontWeight: 600; color: red; padding: [5, 1]; radius: 6 * corners; background: alpha(red, 0.16) }
+                  }
+                  Text { text: e.sizeText; fontSize: 10; color: muted }
+                }
+              }
+              if detail.truncated {
+                Text { text: "Showing first 300 of ${detail.total} entries"; fontSize: 11; color: muted; align: center; fill: width; padding: 6 }
+              }
+            }
+          }
+          Spacer { height: screenInset + 12 }
+        }
+      }
+    }
+
+    // CONFIRMATION / RENAME MODALS
+    if modal != "" {
+      Box {
+        fill: true
+        background: alpha(background, 0.8)
+        align: center
+        onTap: { modal = ""; modalArg = "" }
+        Column {
+          width: 320
+          padding: 18
+          gap: 12
+          radius: 18 * corners
+          background: surface
+          border: 1
+          borderColor: modal == "delete" ? red : alpha(accent, 0.7)
+          onTap: { }
+
+          if modal == "install" {
+            Text { text: destPath == "/" ? "Install / Restore Archive?" : "Extract Archive?"; fontSize: 16; fontWeight: 600; color: foreground }
+            Text { text: "Archive: ${detail.name}\nTarget: ${destPath}${skipStyle ? "\nSkipping: style.toml" : ""}${autoBackup && destPath == "/" && isOmalauncher ? "\nAuto-backup: ON (/tmp/pre-restore-*.tar.gz)" : ""}"; fontSize: 12; color: muted }
+            Row {
+              fill: width
+              gap: 8
+              Box { weight: 1; onTap: modal = ""; ActionBtn { label: "Cancel"; tint: muted; filled: false } }
+              Box {
+                weight: 1.3
+                onTap: {
+                  if !busy {
+                    busy = true
+                    haptic("strong")
+                    actionRaw = run("sh -c 'exec ~/.config/omalauncher/widgets/.tar-manager/tar-ctl install \"$1\" \"$2\" \"$3\" \"$4\" \"$5\"' _ ${sh(selectedPath)} ${sh(destPath)} ${skipStyle ? "1" : "0"} ${autoBackup ? "1" : "0"} ${fixPerms ? "1" : "0"}")
+                  }
+                }
+                ActionBtn { label: busy ? "Installing…" : "Confirm"; tint: accent; filled: true }
+              }
+            }
+          } else if modal == "update" {
+            let delta = (detail.diffCount ?? 0) + (detail.missingCount ?? 0)
+            Text { text: "Update Archive from Live?"; fontSize: 16; fontWeight: 600; color: foreground }
+            Text { text: "Rebuilds ${detail.name} atomically from your current live files on disk.\nChanged: ${detail.diffCount ?? 0} · Missing: ${detail.missingCount ?? 0}${delta == 0 ? "\n(Archive already matches live files.)" : ""}"; fontSize: 12; color: muted }
+            if detail.hasFullDir == true {
+              Box {
+                onTap: updateIncludeNew = !updateIncludeNew
+                ToggleRow { label: "Include new files"; sub: "Also add newly created files inside .config/omalauncher"; on: updateIncludeNew }
+              }
+            }
+            Row {
+              fill: width
+              gap: 8
+              Box { weight: 1; onTap: modal = ""; ActionBtn { label: "Cancel"; tint: muted; filled: false } }
+              Box {
+                weight: 1.3
+                onTap: {
+                  if !busy {
+                    busy = true
+                    haptic("strong")
+                    actionRaw = run("sh -c 'exec ~/.config/omalauncher/widgets/.tar-manager/tar-ctl update \"$1\" \"$2\"' _ ${sh(selectedPath)} ${updateIncludeNew ? "1" : "0"}")
+                  }
+                }
+                ActionBtn { label: busy ? "Updating…" : "Update"; tint: yellow; filled: true }
+              }
+            }
+          } else if modal == "extract-one" {
+            Text { text: "Extract Single File?"; fontSize: 16; fontWeight: 600; color: foreground }
+            Text { text: "${modalArg}\n\nTo: ${destPath}"; fontSize: 12; font: mono; color: muted }
+            Row {
+              fill: width
+              gap: 8
+              Box { weight: 1; onTap: { modal = ""; modalArg = "" }; ActionBtn { label: "Cancel"; tint: muted; filled: false } }
+              Box {
+                weight: 1.3
+                onTap: {
+                  if !busy {
+                    busy = true
+                    haptic("medium")
+                    actionRaw = run("sh -c 'exec ~/.config/omalauncher/widgets/.tar-manager/tar-ctl install-file \"$1\" \"$2\" \"$3\"' _ ${sh(selectedPath)} ${sh(modalArg)} ${sh(destPath)}")
+                  }
+                }
+                ActionBtn { label: busy ? "Extracting…" : "Extract"; tint: accent; filled: true }
+              }
+            }
+          } else if modal == "rename" {
+            Text { text: "Rename Archive"; fontSize: 16; fontWeight: 600; color: foreground }
+            Row {
+              fill: width
+              padding: [12, 2]
+              radius: 10 * corners
+              background: background
+              border: 1
+              borderColor: alpha(border, 0.7)
+              Input { text: renameDraft; placeholder: "new-name.tar.gz"; focus: true; underline: false; font: mono; fontSize: 13; weight: 1; onChange: renameDraft = value }
+            }
+            Row {
+              fill: width
+              gap: 8
+              Box { weight: 1; onTap: modal = ""; ActionBtn { label: "Cancel"; tint: muted; filled: false } }
+              Box {
+                weight: 1.2
+                onTap: {
+                  if !busy {
+                    busy = true
+                    actionRaw = run("sh -c 'exec ~/.config/omalauncher/widgets/.tar-manager/tar-ctl rename \"$1\" \"$2\"' _ ${sh(selectedPath)} ${sh(renameDraft)}")
+                  }
+                }
+                ActionBtn { label: "Save"; tint: accent; filled: true }
+              }
+            }
+          } else if modal == "delete" {
+            Text { text: "Delete Archive?"; fontSize: 16; fontWeight: 600; color: red }
+            Text { text: "Permanently delete ${detail.name}?\nThis cannot be undone."; fontSize: 12; color: muted }
+            Row {
+              fill: width
+              gap: 8
+              Box { weight: 1; onTap: modal = ""; ActionBtn { label: "Cancel"; tint: muted; filled: false } }
+              Box {
+                weight: 1.2
+                onTap: {
+                  if !busy {
+                    busy = true
+                    haptic("strong")
+                    actionRaw = run("sh -c 'exec ~/.config/omalauncher/widgets/.tar-manager/tar-ctl delete \"$1\"' _ ${sh(selectedPath)}")
+                  }
+                }
+                ActionBtn { label: "Delete"; tint: red; filled: true }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

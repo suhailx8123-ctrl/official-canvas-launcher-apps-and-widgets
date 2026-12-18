@@ -1,0 +1,657 @@
+#!/usr/bin/env python3
+"""Backend helper for tar-forge.owl: scan, inspect, verify, install, update, backup, rename, and delete tar archives."""
+
+import datetime
+import gzip
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tarfile
+
+ARCHIVE_EXTS = (".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz", ".tar")
+STATE_PATH = os.path.expanduser("~/.config/omalauncher/widgets/.tar-manager/state.json")
+
+DEFAULT_DIRS = [
+    ("pain", "/home/pain"),
+    ("root", "/root"),
+    ("downloads", "/root/Downloads"),
+    ("sdcard", "/sdcard/Download"),
+]
+
+LONGPRESS_PATHS = [
+    "/root/.config/omalauncher/style/style.toml",
+    "/root/.config/omalauncher/widgets/alpha-drawer.owl",
+    "/root/.config/omalauncher/widgets/alpha-drawer-search.owl",
+    "/root/.config/omalauncher/widgets/drawer-search.owl",
+    "/root/.config/omalauncher/widgets/strip.owl",
+    "/root/.config/omalauncher/widgets/app-info.owl",
+    "/root/.config/omalauncher/widgets/.open-as.json",
+    "/root/.config/omalauncher/widgets/.docks",
+    "/root/.config/omalauncher/widgets/.app-info",
+    "/usr/local/bin/omalauncher-app-open-as",
+    "/usr/local/bin/omalauncher-app-edit",
+]
+
+HELPER_BINS = [
+    "/usr/local/bin/omalauncher-app-open-as",
+    "/usr/local/bin/omalauncher-app-edit",
+    "/root/.config/omalauncher/widgets/.docks/dock-ctl",
+    "/root/.config/omalauncher/widgets/.app-info/app-info-ctl",
+]
+
+VOLATILE_SUBSTRINGS = (
+    "/__pycache__/",
+    "/.check/",
+    "/.preview/",
+    "/.errors/",
+    "/.tar-manager/",
+    "/.my-store/undo-tmp/",
+    "/.my-store/icons/",
+    "/widgets/.docks/index.json",
+    "/widgets/.docks/strip.owl.json",
+    "/widgets/.app-info/target.json",
+    "/widgets/.open-as.json",
+    "/style/errors.txt",
+    "/home/errors.txt",
+    ".bak",
+)
+
+
+def out(obj: dict) -> int:
+    print(json.dumps(obj, ensure_ascii=False))
+    return 0
+
+
+def fmt_size(num: int) -> str:
+    val = float(num)
+    for unit in ("B", "KB", "MB", "GB"):
+        if val < 1024 or unit == "GB":
+            if unit == "B":
+                return f"{int(val)} B"
+            return f"{val:.1f} {unit}" if val < 10 else f"{val:.0f} {unit}"
+        val /= 1024
+    return f"{num} B"
+
+
+def is_archive(name: str) -> bool:
+    low = name.lower()
+    return any(low.endswith(ext) for ext in ARCHIVE_EXTS)
+
+
+def is_root_relative(names: list[str]) -> bool:
+    root_prefixes = ("root/", "usr/", "etc/", "home/", "opt/", "var/")
+    return any(n.lstrip("./").startswith(root_prefixes) for n in names if n)
+
+
+def is_volatile(member_name: str) -> bool:
+    norm = "/" + member_name.lstrip("./")
+    return any(s in norm for s in VOLATILE_SUBSTRINGS)
+
+
+def load_state() -> dict:
+    try:
+        with open(STATE_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            data.setdefault("installedByPath", {})
+            data.setdefault("lastInstalled", "")
+            return data
+    except Exception:
+        pass
+    return {"installedByPath": {}, "lastInstalled": ""}
+
+
+def save_state(state: dict) -> None:
+    os.makedirs(os.path.dirname(STATE_PATH), exist_ok=True)
+    tmp = f"{STATE_PATH}.tmp.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, STATE_PATH)
+
+
+def mark_installed(path: str, dest: str) -> None:
+    state = load_state()
+    real = os.path.realpath(path)
+    ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+    state["installedByPath"][real] = {"path": path, "dest": dest, "ts": ts}
+    if dest == "/":
+        state["lastInstalled"] = real
+    save_state(state)
+
+
+def file_sha256(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def member_sha256(tf: tarfile.TarFile, m: tarfile.TarInfo) -> str:
+    f = tf.extractfile(m)
+    if f is None:
+        return ""
+    h = hashlib.sha256()
+    with f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def classify_entries(names: list[str]) -> list[str]:
+    tags: list[str] = []
+    norm = [n.lstrip("./") for n in names]
+    if any(n.startswith("root/.config/omalauncher") for n in norm):
+        tags.append("omalauncher")
+    if any(n == "root/.config/omalauncher/style/style.toml" for n in norm):
+        tags.append("style.toml")
+    if any(n.startswith("usr/local/bin/") for n in norm):
+        tags.append("scripts")
+    if any(n.endswith(".owl") for n in norm):
+        tags.append("owl")
+    return tags
+
+
+def compare_member_to_live(tf: tarfile.TarFile, m: tarfile.TarInfo) -> str:
+    if not m.isfile():
+        return ""
+    live = os.path.normpath(os.path.join("/", m.name.lstrip("./")))
+    if not os.path.isfile(live):
+        return "missing"
+    try:
+        st = os.stat(live)
+        if st.st_size != m.size:
+            return "changed"
+        if file_sha256(live) != member_sha256(tf, m):
+            return "changed"
+        return "same"
+    except OSError:
+        return "missing"
+
+
+def quick_summary(path: str, state: dict) -> dict:
+    st = os.stat(path)
+    real = os.path.realpath(path)
+    rec = state.get("installedByPath", {}).get(real)
+    entries = 0
+    tags: list[str] = []
+    root_rel = False
+    valid = True
+    err = ""
+    tracked = 0
+    diff_count = 0
+    missing_count = 0
+    try:
+        with tarfile.open(path, "r:*") as tf:
+            members = tf.getmembers()
+            entries = len(members)
+            names = [m.name for m in members]
+            root_rel = is_root_relative(names)
+            tags = classify_entries(names)
+            if root_rel:
+                for m in members:
+                    if not m.isfile() or is_volatile(m.name):
+                        continue
+                    tracked += 1
+                    cmp_state = compare_member_to_live(tf, m)
+                    if cmp_state == "changed":
+                        diff_count += 1
+                    elif cmp_state == "missing":
+                        missing_count += 1
+    except Exception as e:
+        valid = False
+        err = str(e)
+
+    exact_match = valid and root_rel and tracked > 0 and diff_count == 0 and missing_count == 0
+    recorded = rec is not None
+    installed = exact_match or recorded
+    return {
+        "name": os.path.basename(path),
+        "path": path,
+        "dir": os.path.dirname(path),
+        "size": st.st_size,
+        "sizeText": fmt_size(st.st_size),
+        "mtime": int(st.st_mtime),
+        "mtimeText": datetime.datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M"),
+        "entries": entries,
+        "rootRel": root_rel,
+        "tags": tags,
+        "valid": valid,
+        "err": err,
+        "installed": installed,
+        "exactMatch": exact_match,
+        "diffCount": diff_count,
+        "missingCount": missing_count,
+        "tracked": tracked,
+        "installedAt": rec.get("ts", "") if isinstance(rec, dict) else "",
+    }
+
+
+def cmd_scan(extra_dir: str = "") -> int:
+    state = load_state()
+    seen: set[str] = set()
+    items: list[dict] = []
+    dirs: list[tuple[str, str]] = list(DEFAULT_DIRS)
+    if extra_dir:
+        exp = os.path.expanduser(extra_dir)
+        if os.path.isdir(exp):
+            dirs.insert(0, ("custom", exp))
+
+    for label, d in dirs:
+        if not os.path.isdir(d):
+            continue
+        try:
+            names = sorted(os.listdir(d))
+        except OSError:
+            continue
+        for fname in names:
+            if not is_archive(fname):
+                continue
+            full = os.path.join(d, fname)
+            real = os.path.realpath(full)
+            if real in seen or not os.path.isfile(full):
+                continue
+            seen.add(real)
+            info = quick_summary(full, state)
+            info["folder"] = label
+            items.append(info)
+
+    items.sort(key=lambda x: x["mtime"], reverse=True)
+    return out({"ok": True, "items": items})
+
+
+def cmd_inspect(path: str) -> int:
+    path = os.path.expanduser(path)
+    if not os.path.isfile(path):
+        return out({"ok": False, "msg": f"File not found: {path}"})
+    state = load_state()
+    real = os.path.realpath(path)
+    rec = state.get("installedByPath", {}).get(real)
+    st = os.stat(path)
+    entries: list[dict] = []
+    names: list[str] = []
+    tracked = 0
+    diff_count = 0
+    missing_count = 0
+    changed_files: list[str] = []
+    try:
+        with tarfile.open(path, "r:*") as tf:
+            members = tf.getmembers()
+            names = [m.name for m in members]
+            root_rel = is_root_relative(names)
+            for m in members:
+                cmp_state = ""
+                if root_rel and m.isfile() and not is_volatile(m.name):
+                    tracked += 1
+                    cmp_state = compare_member_to_live(tf, m)
+                    if cmp_state == "changed":
+                        diff_count += 1
+                        changed_files.append(m.name)
+                    elif cmp_state == "missing":
+                        missing_count += 1
+                        changed_files.append(m.name)
+                if len(entries) < 300:
+                    entries.append({
+                        "name": m.name,
+                        "dir": m.isdir(),
+                        "link": m.issym() or m.islnk(),
+                        "size": m.size,
+                        "sizeText": "dir" if m.isdir() else fmt_size(m.size),
+                        "mode": oct(m.mode & 0o777)[2:].zfill(3),
+                        "state": cmp_state,
+                    })
+    except Exception as e:
+        return out({"ok": False, "msg": f"Cannot read archive: {e}"})
+
+    exact_match = root_rel and tracked > 0 and diff_count == 0 and missing_count == 0
+    installed = exact_match or (rec is not None)
+    tags = classify_entries(names)
+    return out({
+        "ok": True,
+        "name": os.path.basename(path),
+        "path": path,
+        "size": st.st_size,
+        "sizeText": fmt_size(st.st_size),
+        "mtimeText": datetime.datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M"),
+        "total": len(names),
+        "truncated": len(names) > 300,
+        "rootRel": root_rel,
+        "defaultDest": "/" if root_rel else "/tmp/extract",
+        "tags": tags,
+        "entries": entries,
+        "installed": installed,
+        "exactMatch": exact_match,
+        "diffCount": diff_count,
+        "missingCount": missing_count,
+        "tracked": tracked,
+        "changedFiles": changed_files[:40],
+        "installedAt": rec.get("ts", "") if isinstance(rec, dict) else "",
+        "canUpdate": root_rel,
+        "hasFullDir": any(n.lstrip("./").rstrip("/") == "root/.config/omalauncher" for n in names),
+    })
+
+
+def cmd_verify(path: str) -> int:
+    path = os.path.expanduser(path)
+    if not os.path.isfile(path):
+        return out({"ok": False, "msg": f"File not found: {path}"})
+    try:
+        low = path.lower()
+        if low.endswith((".tar.gz", ".tgz")):
+            with gzip.open(path, "rb") as gf:
+                while gf.read(65536):
+                    pass
+        with tarfile.open(path, "r:*") as tf:
+            count = sum(1 for _ in tf.getmembers())
+        return out({"ok": True, "msg": f"Integrity OK ({count} entries)"})
+    except Exception as e:
+        return out({"ok": False, "msg": f"Integrity check failed: {e}"})
+
+
+def safe_member_target(dest: str, name: str) -> str | None:
+    rel = name.lstrip("/")
+    target = os.path.normpath(os.path.join(dest, rel))
+    if dest == "/":
+        return target
+    dest_norm = os.path.normpath(dest)
+    if target != dest_norm and not target.startswith(dest_norm + os.sep):
+        return None
+    return target
+
+
+def post_install_actions(extracted_names: list[str], fix_perms: bool) -> list[str]:
+    notes: list[str] = []
+    if fix_perms:
+        for p in HELPER_BINS:
+            if os.path.isfile(p):
+                try:
+                    os.chmod(p, 0o755)
+                except OSError:
+                    pass
+        notes.append("chmod 755 helpers")
+
+    norm = [n.lstrip("./") for n in extracted_names]
+    dock_ctl = "/root/.config/omalauncher/widgets/.docks/dock-ctl"
+    if os.path.isfile(dock_ctl) and any(".docks" in n or n.endswith("strip.owl") for n in norm):
+        subprocess.run([dock_ctl, "refresh"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        notes.append("docks refreshed")
+    return notes
+
+
+def backup_before_restore() -> str:
+    ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    dest = f"/tmp/pre-restore-{ts}.tar.gz"
+    subprocess.run(
+        ["tar", "-czf", dest, "/root/.config/omalauncher"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    return dest
+
+
+def cmd_install(args: list[str]) -> int:
+    if len(args) < 2:
+        return out({"ok": False, "msg": "Usage: install <archive> <dest> [skip_style:0|1] [auto_bak:0|1] [fix_perms:0|1]"})
+    path = os.path.expanduser(args[0])
+    dest = os.path.expanduser(args[1]).strip() or "/"
+    skip_style = (args[2] == "1") if len(args) > 2 else False
+    auto_bak = (args[3] == "1") if len(args) > 3 else False
+    fix_perms = (args[4] == "1") if len(args) > 4 else True
+
+    if not os.path.isfile(path):
+        return out({"ok": False, "msg": f"File not found: {path}"})
+    os.makedirs(dest, exist_ok=True)
+
+    bak_path = ""
+    if auto_bak and dest == "/" and os.path.isdir("/root/.config/omalauncher"):
+        bak_path = backup_before_restore()
+
+    extracted: list[str] = []
+    skipped = 0
+    try:
+        with tarfile.open(path, "r:*") as tf:
+            members = tf.getmembers()
+            for m in members:
+                norm = m.name.lstrip("./")
+                if skip_style and norm == "root/.config/omalauncher/style/style.toml":
+                    skipped += 1
+                    continue
+                if safe_member_target(dest, m.name) is None:
+                    return out({"ok": False, "msg": f"Blocked unsafe path in archive: {m.name}"})
+                tf.extract(m, path=dest)
+                extracted.append(m.name)
+    except Exception as e:
+        return out({"ok": False, "msg": f"Install failed: {e}"})
+
+    mark_installed(path, dest)
+    notes = post_install_actions(extracted, fix_perms) if dest == "/" else []
+    msg = f"Installed {len(extracted)} entries to {dest}"
+    if skipped:
+        msg += " (skipped style.toml)"
+    if bak_path:
+        msg += f" · backup: {bak_path}"
+    if notes:
+        msg += f" · {', '.join(notes)}"
+    return out({"ok": True, "msg": msg, "backup": bak_path, "count": len(extracted)})
+
+
+def cmd_update(args: list[str]) -> int:
+    if not args:
+        return out({"ok": False, "msg": "Usage: update <archive> [include_new:0|1]"})
+    path = os.path.expanduser(args[0])
+    include_new = (args[1] == "1") if len(args) > 1 else False
+    if not os.path.isfile(path):
+        return out({"ok": False, "msg": f"File not found: {path}"})
+
+    try:
+        with tarfile.open(path, "r:*") as tf:
+            members = tf.getmembers()
+            names = [m.name for m in members]
+    except Exception as e:
+        return out({"ok": False, "msg": f"Cannot read archive: {e}"})
+
+    if not is_root_relative(names):
+        return out({"ok": False, "msg": "Only root-relative archives can be updated from live files."})
+
+    tmp = f"{path}.tmp.{os.getpid()}"
+    low = path.lower()
+    if low.endswith((".tar.bz2", ".tbz2")):
+        wmode = "w:bz2"
+    elif low.endswith((".tar.xz", ".txz")):
+        wmode = "w:xz"
+    elif low.endswith(".tar"):
+        wmode = "w"
+    else:
+        wmode = "w:gz"
+
+    updated = 0
+    missing = 0
+    has_full_dir = any(n.lstrip("./").rstrip("/") == "root/.config/omalauncher" for n in names)
+
+    try:
+        if include_new and has_full_dir:
+            sources: list[str] = []
+            seen_roots: set[str] = set()
+            for n in names:
+                norm = n.lstrip("./").rstrip("/")
+                if norm == "root/.config/omalauncher" and "/root/.config/omalauncher" not in seen_roots:
+                    seen_roots.add("/root/.config/omalauncher")
+                    sources.append("/root/.config/omalauncher")
+                elif norm.startswith("usr/local/bin/") and "/" not in norm[len("usr/local/bin/"):]:
+                    live = "/" + norm
+                    if os.path.exists(live) and live not in seen_roots:
+                        seen_roots.add(live)
+                        sources.append(live)
+            flag = "-cjf" if wmode == "w:bz2" else "-cJf" if wmode == "w:xz" else "-cf" if wmode == "w" else "-czf"
+            proc = subprocess.run(["tar", flag, tmp, *sources], capture_output=True, text=True, check=False)
+            if proc.returncode != 0:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+                return out({"ok": False, "msg": f"tar update failed: {proc.stderr.strip()}"})
+            with tarfile.open(tmp, "r:*") as tf:
+                updated = len(tf.getmembers())
+        else:
+            added: set[str] = set()
+            with tarfile.open(tmp, wmode) as out_tf:
+                for m in members:
+                    norm = m.name.lstrip("./")
+                    if not norm or norm in added:
+                        continue
+                    live = os.path.normpath(os.path.join("/", norm))
+                    if not os.path.exists(live):
+                        missing += 1
+                        continue
+                    added.add(norm)
+                    out_tf.add(live, arcname=norm, recursive=False)
+                    updated += 1
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except Exception as e:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        return out({"ok": False, "msg": f"Update failed: {e}"})
+
+    mark_installed(path, "/")
+    st = os.stat(path)
+    msg = f"Updated {os.path.basename(path)} ({updated} entries, {fmt_size(st.st_size)})"
+    if missing:
+        msg += f" · {missing} missing on disk skipped"
+    return out({"ok": True, "msg": msg, "updated": updated, "missing": missing})
+
+
+def cmd_install_file(args: list[str]) -> int:
+    if len(args) < 3:
+        return out({"ok": False, "msg": "Usage: install-file <archive> <member> <dest>"})
+    path = os.path.expanduser(args[0])
+    member_name = args[1]
+    dest = os.path.expanduser(args[2]).strip() or "/"
+    if not os.path.isfile(path):
+        return out({"ok": False, "msg": f"File not found: {path}"})
+    os.makedirs(dest, exist_ok=True)
+    target = safe_member_target(dest, member_name)
+    if target is None:
+        return out({"ok": False, "msg": f"Blocked unsafe path: {member_name}"})
+    try:
+        with tarfile.open(path, "r:*") as tf:
+            m = tf.getmember(member_name)
+            tf.extract(m, path=dest)
+    except Exception as e:
+        return out({"ok": False, "msg": f"Extract failed: {e}"})
+    return out({"ok": True, "msg": f"Extracted {member_name} → {target}"})
+
+
+def cmd_rename(path: str, new_name: str) -> int:
+    path = os.path.expanduser(path)
+    new_name = os.path.basename(new_name.strip())
+    if not os.path.isfile(path):
+        return out({"ok": False, "msg": f"File not found: {path}"})
+    if not new_name:
+        return out({"ok": False, "msg": "New name cannot be empty"})
+    if not is_archive(new_name):
+        new_name += ".tar.gz"
+    new_path = os.path.join(os.path.dirname(path), new_name)
+    if os.path.exists(new_path):
+        return out({"ok": False, "msg": f"Already exists: {new_name}"})
+    old_real = os.path.realpath(path)
+    try:
+        os.rename(path, new_path)
+    except Exception as e:
+        return out({"ok": False, "msg": f"Rename failed: {e}"})
+    state = load_state()
+    if old_real in state.get("installedByPath", {}):
+        rec = state["installedByPath"].pop(old_real)
+        new_real = os.path.realpath(new_path)
+        rec["path"] = new_path
+        state["installedByPath"][new_real] = rec
+        if state.get("lastInstalled") == old_real:
+            state["lastInstalled"] = new_real
+        save_state(state)
+    return out({"ok": True, "msg": f"Renamed to {new_name}", "path": new_path, "name": new_name})
+
+
+def cmd_delete(path: str) -> int:
+    path = os.path.expanduser(path)
+    if not os.path.isfile(path):
+        return out({"ok": False, "msg": f"File not found: {path}"})
+    old_real = os.path.realpath(path)
+    try:
+        os.remove(path)
+    except Exception as e:
+        return out({"ok": False, "msg": f"Delete failed: {e}"})
+    state = load_state()
+    if old_real in state.get("installedByPath", {}):
+        state["installedByPath"].pop(old_real, None)
+        if state.get("lastInstalled") == old_real:
+            state["lastInstalled"] = ""
+        save_state(state)
+    return out({"ok": True, "msg": f"Deleted {os.path.basename(path)}"})
+
+
+def cmd_create_backup(kind: str, out_dir: str, custom_name: str = "") -> int:
+    out_dir = os.path.expanduser(out_dir.strip() or "/home/pain")
+    os.makedirs(out_dir, exist_ok=True)
+    ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    name = os.path.basename(custom_name.strip()) if custom_name.strip() else ""
+    if not name:
+        name = f"omalauncher-{kind}-backup-{ts}.tar.gz"
+    elif not is_archive(name):
+        name += ".tar.gz"
+    target = os.path.join(out_dir, name)
+    if os.path.exists(target):
+        return out({"ok": False, "msg": f"Already exists: {target}"})
+
+    if kind == "longpress":
+        sources = [p for p in LONGPRESS_PATHS if os.path.exists(p)]
+    elif kind == "full":
+        sources = [p for p in ("/root/.config/omalauncher", "/usr/local/bin/omalauncher-app-open-as", "/usr/local/bin/omalauncher-app-edit") if os.path.exists(p)]
+    else:
+        return out({"ok": False, "msg": f"Unknown backup kind: {kind}"})
+
+    try:
+        proc = subprocess.run(
+            ["tar", "-czf", target, *sources],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return out({"ok": False, "msg": f"tar failed: {proc.stderr.strip()}"})
+        os.chmod(target, 0o644)
+        st = os.stat(target)
+    except Exception as e:
+        return out({"ok": False, "msg": f"Backup failed: {e}"})
+    mark_installed(target, "/")
+    return out({"ok": True, "msg": f"Created {name} ({fmt_size(st.st_size)})", "path": target, "name": name})
+
+
+def main() -> int:
+    if len(sys.argv) < 2:
+        return out({"ok": False, "msg": "Missing command"})
+    cmd = sys.argv[1]
+    args = sys.argv[2:]
+    if cmd == "scan":
+        return cmd_scan(args[0] if args else "")
+    if cmd == "inspect" and args:
+        return cmd_inspect(args[0])
+    if cmd == "verify" and args:
+        return cmd_verify(args[0])
+    if cmd == "install":
+        return cmd_install(args)
+    if cmd == "update":
+        return cmd_update(args)
+    if cmd == "install-file":
+        return cmd_install_file(args)
+    if cmd == "rename" and len(args) >= 2:
+        return cmd_rename(args[0], args[1])
+    if cmd == "delete" and args:
+        return cmd_delete(args[0])
+    if cmd == "create-backup" and len(args) >= 2:
+        return cmd_create_backup(args[0], args[1], args[2] if len(args) > 2 else "")
+    return out({"ok": False, "msg": f"Unknown command: {cmd}"})
+
+
+if __name__ == "__main__":
+    sys.exit(main())
